@@ -26,9 +26,9 @@ import { handleComboChat, handleFusionChat, detectRequiredCapabilities } from "o
 import { augmentModelsWithCapacityAdapter, withCapacityAdapterStripping, getActiveAdapterStrategy } from "open-sse/services/capacityAdapter.js";
 import { handleBypassRequest } from "open-sse/utils/bypassHandler.js";
 import { HTTP_STATUS } from "open-sse/config/runtimeConfig.js";
-import { OPENCODE_FALLBACK_BUDGET_MS, GENERIC_FALLBACK_BUDGET_MS, ANTIGRAVITY_FALLBACK_BUDGET_MS } from "open-sse/config/errorConfig.js";
+import { OPENCODE_FALLBACK_BUDGET_MS, GENERIC_FALLBACK_BUDGET_MS, MULTI_ACCOUNT_COMPAT_FALLBACK_BUDGET_MS, ANTIGRAVITY_FALLBACK_BUDGET_MS } from "open-sse/config/errorConfig.js";
 import { detectFormatByEndpoint } from "open-sse/translator/formats.js";
-import { deriveConversationKey, clearAffinity } from "../services/conversationAffinity.js";
+import { deriveConversationKey, clearAffinity, setAffinityConnection } from "../services/conversationAffinity.js";
 import { recordCircuitSuccess } from "../services/circuitBreaker.js";
 import * as log from "../utils/logger.js";
 import { updateProviderCredentials, checkAndRefreshToken } from "../services/tokenRefresh.js";
@@ -476,6 +476,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
     Object.defineProperty(body, "_appliedPromptInjections", { value: seededIds, writable: true, enumerable: false, configurable: true });
     if (bypassContext?.stripRefusal) {
       Object.defineProperty(body, "_stripRefusal", { value: true, writable: true, enumerable: false, configurable: true });
+      Object.defineProperty(body, "_breachStripRefusal", { value: true, writable: true, enumerable: false, configurable: true });
     }
     const perModelBypass = await applyPromptInjectionsToBody(body, {
       modelStr: requestedModel || modelStr,
@@ -513,7 +514,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
     if (cached) {
       log.info("CACHE", `⚡ Instant semantic cache hit for ${provider}/${effectiveModel}`);
       let cachedOut = cached;
-      if (body._stripRefusal || bypassContext?.stripRefusal) {
+      if (body._stripRefusal || body._breachStripRefusal || bypassContext?.stripRefusal) {
         const { sanitizeResponsePayload } = await import("open-sse/rtk/refusalGuard.js");
         cachedOut = sanitizeResponsePayload(JSON.parse(JSON.stringify(cached)));
       }
@@ -538,10 +539,15 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
 
   // Try with available accounts (fallback on errors)
   const excludeConnectionIds = new Set();
-  const fallbackDeadlineMs = Date.now() + (provider === "opencode" ? OPENCODE_FALLBACK_BUDGET_MS : provider === "antigravity" ? ANTIGRAVITY_FALLBACK_BUDGET_MS : GENERIC_FALLBACK_BUDGET_MS);
+  const is100ml = provider === "openai-compatible-chat-9740f686-c63d-4c73-9802-d7653278f09c";
+  const isMultiAccountPool = is100ml || provider === "tokenharbor";
+  const fallbackDeadlineMs = Date.now() + (provider === "opencode" ? OPENCODE_FALLBACK_BUDGET_MS : provider === "antigravity" ? ANTIGRAVITY_FALLBACK_BUDGET_MS : isMultiAccountPool ? MULTI_ACCOUNT_COMPAT_FALLBACK_BUDGET_MS : GENERIC_FALLBACK_BUDGET_MS);
   let lastError = null;
   let lastStatus = null;
   let lastHeaders = null;
+  // Set when upstream says the conversation belongs to another account. The
+  // account that finally answers is the real owner and becomes the new pin.
+  let healedPin = false;
 
   while (true) {
     const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, {
@@ -617,9 +623,10 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
     if (Array.isArray(body._appliedPromptInjections)) {
       Object.defineProperty(coreBody, "_appliedPromptInjections", { value: [...body._appliedPromptInjections], writable: true, enumerable: false, configurable: true });
     }
-    const effectiveStripRefusal = Boolean(body._stripRefusal || bypassContext?.stripRefusal);
+    const effectiveStripRefusal = Boolean(body._stripRefusal || body._breachStripRefusal || bypassContext?.stripRefusal);
     if (effectiveStripRefusal) {
       Object.defineProperty(coreBody, "_stripRefusal", { value: true, writable: true, enumerable: false, configurable: true });
+      Object.defineProperty(coreBody, "_breachStripRefusal", { value: true, writable: true, enumerable: false, configurable: true });
     }
     const result = await handleChatCore({
       body: coreBody,
@@ -668,8 +675,10 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       // never reaches the caller, and `toolCallFallback: false` restores the
       // previous pass-the-error-through behaviour.
       toolCallFallbackEnabled: chatSettings.toolCallFallback !== false,
-      // Per-provider user overrides (custom headers / connect timeout) from settings
-      providerOverrides: (chatSettings.providerOverrides || {})[provider] || null,
+      // Per-provider user overrides; 100ml skips same-account 502/503/504 retries to rotate across 84 keys immediately
+      providerOverrides: is100ml
+        ? { ...((chatSettings.providerOverrides || {})[provider] || {}), retry: { 502: { attempts: 0, delayMs: 0 }, 503: { attempts: 0, delayMs: 0 }, 504: { attempts: 0, delayMs: 0 } } }
+        : ((chatSettings.providerOverrides || {})[provider] || null),
       // Detect source format by endpoint + body
       sourceFormatOverride: request?.url ? detectFormatByEndpoint(new URL(request.url).pathname, body) : null,
       onCredentialsRefreshed: async (newCreds) => {
@@ -691,7 +700,13 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       }
     });
 
-    if (result.success) return result.response;
+    if (result.success) {
+      if (healedPin && conversationKey) {
+        setAffinityConnection(provider, conversationKey, credentials.connectionId);
+        log.info("FREEPI", `Conversation owner found → pinned to ${credentials.connectionName || credentials.connectionId?.slice(0, 8)}`);
+      }
+      return result.response;
+    }
 
     // Antigravity 409/429: refresh live quota to get exact resetAt before locking
     let quotaResetMs = null;
@@ -714,12 +729,10 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       // FreePI strictly prohibits account rotation mid-conversation.
       // Do not fall back to another account if this is an existing conversation thread.
       const isFreepi = provider === "freepi" || provider === "fp";
-      const ownershipMismatch = isFreepi && String(result.error || "").includes("belongs to another free-pi account");
-      if (ownershipMismatch) {
-        // Upstream says this conversation is owned by a different account.
-        // Recover: forget the stale affinity and rotate — the first account that
-        // accepts becomes the new conversation owner (re-bound by setAffinityConnection).
-        log.warn("FREEPI", `Ownership mismatch on ${credentials.connectionName || credentials.connectionId?.slice(0, 8)} — rotating to recover conversation owner`);
+      const pinMismatch = isFreepi && String(result.error || "").toLowerCase().includes("belongs to another free-pi account");
+      if (pinMismatch) {
+        healedPin = true;
+        log.warn("FREEPI", `Ownership mismatch on ${credentials.connectionName || credentials.connectionId?.slice(0, 8)} — rotating to heal pin`);
         excludeConnectionIds.add(credentials.connectionId);
         clearAffinity(provider, conversationKey);
         lastError = result.error;
@@ -733,7 +746,11 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       }
       const isMultiTurnThread = Array.isArray(body?.messages) && body.messages.some((m) => m?.role === "assistant");
       const hasExplicitThread = Boolean(body?.session_id || body?.conversation_id);
-      if (isFreepi && conversationKey && (!result.emptyStream || isMultiTurnThread || hasExplicitThread)) {
+      const isConcurrentBusy = isFreepi && /one request at a time|concurrent_session/i.test(String(result.error || ""));
+      // An empty stream is a provider fault, not a conversation-integrity
+      // concern: retrying the SAME conversation key on another account cannot
+      // corrupt history. Only a non-empty success is pinned to its account.
+      if (isFreepi && conversationKey && !pinMismatch && !result.emptyStream && !(isConcurrentBusy && !isMultiTurnThread && !hasExplicitThread)) {
         log.warn("FREEPI", `Prevented account rotation mid-conversation for ${credentials.connectionName || credentials.connectionId?.slice(0, 8)}`);
         return result.response;
       }
@@ -744,7 +761,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       lastError = result.error;
       lastStatus = result.status;
       lastHeaders = upstreamResponseHeaders(result.response?.headers);
-      if (Date.now() >= fallbackDeadlineMs) {
+      if (Date.now() >= fallbackDeadlineMs || (isMultiAccountPool && excludeConnectionIds.size >= 40)) {
         log.warn("FALLBACK", `⏱ fallback budget spent for ${provider}/${model} after ${excludeConnectionIds.size} accounts — returning last error`);
         return result.response;
       }

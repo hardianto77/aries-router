@@ -1,9 +1,4 @@
-import REGISTRY_MODULE from "../providers/registry/index.js";
-// Build output may emit the default export as an id->entry object map instead of an array
-// (minifier artifact). Normalize so OAUTH_ALIASES / PROVIDER_ID_TO_ALIAS always iterate entries.
-const REGISTRY = Array.isArray(REGISTRY_MODULE)
-  ? REGISTRY_MODULE
-  : Object.values(REGISTRY_MODULE || {});
+import REGISTRY from "../providers/registry/index.js";
 // PROVIDER_MODELS now built from providers/registry (transport + models co-located)
 import { PROVIDER_MODELS } from "../providers/index.js";
 import { modelQuotaFamily, modelStrip, modelTargetFormat, modelSupportedFormats, normalizeModelId } from "../providers/models/schema.js";

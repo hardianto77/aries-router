@@ -1,0 +1,341 @@
+import { NextResponse } from "next/server";
+import {
+  createProxyPool,
+  getProviderConnections,
+  getProxyPoolById,
+  getProxyPools,
+  updateProviderConnection,
+  updateProxyPool,
+} from "@/models";
+import {
+  HARVEST_FEEDS,
+  SEVEN_DAY_TTL_MS,
+  applyProbeResultToPool,
+  classifySourceKind,
+  computeSevenDayLifecycle,
+  distributeHarvestedFairlyToProviders,
+  isHarvestManagedPool,
+  probeHarvestedPools,
+  probeProxyDeep,
+  syncHarvestedToResidentialFiles,
+} from "@/lib/network/pureResidentialHarvester.js";
+import {
+  executeHarvestCycle,
+  getCooldownSummary,
+  getHarvesterState,
+  runPruneCycle,
+  saveHarvesterConfig,
+  scheduleNextLoop,
+} from "@/lib/network/harvesterRunner.js";
+import { maskProxyUrl } from "@/lib/network/residentialProxyEngine.js";
+
+export const dynamic = "force-dynamic";
+
+function formatHarvestPoolItem(p, nowMs = Date.now()) {
+  const lc = computeSevenDayLifecycle(p, nowMs);
+  return {
+    id: p.id,
+    name: p.name,
+    proxyUrl: maskProxyUrl(p.proxyUrl),
+    type: p.type,
+    isActive: p.isActive !== false,
+    testStatus: p.testStatus || (p.isActive === false ? "error" : "active"),
+    lastError: p.lastError || null,
+    egressIp: p.egressIp || null,
+    ingressIp: p.ingressIp || null,
+    countryCode: p.countryCode || p.loc || null,
+    country: p.country || null,
+    city: p.city || null,
+    isp: p.isp || null,
+    asn: p.asn || null,
+    networkClass: p.networkClass || "residential",
+    isResidential: p.isResidential === true,
+    proxyFlagged: Boolean(p.proxyFlagged),
+    latencyMs: p.latencyMs || null,
+    jitterMs: p.jitterMs ?? null,
+    stabilityPct: p.stabilityPct ?? 100,
+    consecutiveOk: Number.isFinite(Number(p.consecutiveOk)) ? Number(p.consecutiveOk) : 1,
+    consecutiveFailures: Number.isFinite(Number(p.consecutiveFailures)) ? Number(p.consecutiveFailures) : 0,
+    totalFailures: Number.isFinite(Number(p.totalFailures)) ? Number(p.totalFailures) : 0,
+    sourceKind: p.sourceKind || classifySourceKind(p.proxyUrl),
+    firstVerifiedAt: lc.firstVerifiedAt,
+    expiresAt: lc.expiresAt,
+    ageHours: lc.ageHours,
+    remainingDays: lc.remainingDays,
+    lastTestedAt: p.lastTestedAt || null,
+  };
+}
+
+export async function GET() {
+  try {
+    const state = getHarvesterState();
+    const allPools = await getProxyPools().catch(() => []);
+    const nowMs = Date.now();
+    const managedAll = allPools.filter((p) => isHarvestManagedPool(p));
+    const runIds = managedAll
+      .map((p) => p.harvestRunId)
+      .filter(Boolean)
+      .sort()
+      .reverse();
+    const activeRunId = state.currentRunId || runIds[0] || null;
+
+    const harvestedPools = managedAll
+      .map((p) => ({ p, lc: computeSevenDayLifecycle(p, nowMs) }))
+      .filter(({ lc }) => !lc.expired)
+      .sort((a, b) => {
+        const aHealthy = a.p.isActive !== false && a.p.testStatus === "active" ? 0 : 1;
+        const bHealthy = b.p.isActive !== false && b.p.testStatus === "active" ? 0 : 1;
+        if (aHealthy !== bHealthy) return aHealthy - bHealthy;
+        return (a.p.latencyMs || 9999) - (b.p.latencyMs || 9999);
+      })
+      .map(({ p }) => formatHarvestPoolItem(p, nowMs));
+
+    const activePools = harvestedPools.filter((p) => p.isActive && p.testStatus === "active");
+    const degradedCount = harvestedPools.filter((p) => p.testStatus === "degraded").length;
+    const erroredCount = harvestedPools.filter((p) => !p.isActive || p.testStatus !== "active").length;
+    const latencies = activePools.map((p) => p.latencyMs).filter((n) => Number.isFinite(n));
+    const avgLatencyMs = latencies.length ? Math.round(latencies.reduce((a, b) => a + b, 0) / latencies.length) : null;
+    const credentialedCount = harvestedPools.filter((p) => p.sourceKind === "credentialed_isp").length;
+    const publicCount = harvestedPools.length - credentialedCount;
+
+    return NextResponse.json({
+      running: state.running,
+      targetCount: state.targetCount,
+      maxCandidates: state.maxCandidates,
+      strictNoProxyFlag: state.strictNoProxyFlag,
+      customFeeds: state.customFeeds || [],
+      builtInFeedsCount: HARVEST_FEEDS.length,
+      loopIntervalMinutes: state.loopIntervalMinutes,
+      lastRunAt: state.lastRunAt,
+      lastAdded: state.lastAdded,
+      lastTested: state.lastTested,
+      lastDatacenterBlocked: state.lastDatacenterBlocked,
+      lastDeadOrRateLimited: state.lastDeadOrRateLimited,
+      lastPruned: state.lastPruned,
+      lastExpiredSevenDay: state.lastExpiredSevenDay || 0,
+      cooldownCount: getCooldownSummary(),
+      credentialedCount,
+      publicCount,
+      activeCount: activePools.length,
+      degradedCount,
+      erroredCount,
+      lastMessage: state.lastMessage,
+      avgLatencyMs,
+      currentRunId: activeRunId,
+      totalPoolsCount: allPools.length,
+      managedPoolsCount: managedAll.length,
+      harvestedCount: harvestedPools.length,
+      harvestedPools,
+      history: state.history || [],
+    });
+  } catch (err) {
+    return NextResponse.json(
+      { error: err?.message || "Failed to load harvester status", running: false, harvestedPools: [] },
+      { status: 500 }
+    );
+  }
+}
+
+export async function POST(request) {
+  try {
+    const state = getHarvesterState();
+    let body = {};
+    try { body = await request.json(); } catch {}
+    const {
+      action = "start",
+      target,
+      maxCandidates,
+      loopMinutes,
+      customFeeds = [],
+      strictNoProxyFlag = true,
+      poolId = null,
+      proxyUrl = null,
+      saveIfValid = false,
+    } = body;
+
+    if (action === "stop") {
+      state.running = false;
+      state._inCycle = false;
+      state.loopIntervalMinutes = 0;
+      if (state.timer) {
+        clearInterval(state.timer);
+        state.timer = null;
+      }
+      saveHarvesterConfig(state);
+      state.lastMessage = "Harvester stopped by user.";
+      return NextResponse.json({ success: true, running: false, message: state.lastMessage });
+    }
+
+    if (action === "distribute") {
+      const distStats = await distributeHarvestedFairlyToProviders({
+        getProxyPools,
+        getProviderConnections,
+        updateProviderConnection,
+      });
+      state.lastMessage = `Fairly distributed ${distStats.distinctProxiesUsed} pure-residential proxies across ${distStats.providersCovered} providers (${distStats.totalExternalConnections} connections, 0 group pools).`;
+      return NextResponse.json({ success: true, stats: distStats, message: state.lastMessage });
+    }
+
+    if (action === "prune") {
+      const res = await runPruneCycle(Boolean(strictNoProxyFlag));
+      if (!res.started) {
+        return NextResponse.json({ success: false, error: res.error }, { status: 409 });
+      }
+      return NextResponse.json({
+        success: true,
+        running: true,
+        message: res.message,
+      });
+    }
+
+    if (action === "probe") {
+      const strictFlag = strictNoProxyFlag !== false;
+      if (poolId) {
+        const pool = await getProxyPoolById(String(poolId));
+        if (!pool) {
+          return NextResponse.json({ success: false, error: "Proxy pool not found" }, { status: 404 });
+        }
+        const probeResult = await probeProxyDeep(pool.proxyUrl, {
+          strictNoProxyFlag: strictFlag,
+          existingPool: pool,
+        });
+        const updated = await applyProbeResultToPool({ pool, probeResult, updateProxyPool });
+        syncHarvestedToResidentialFiles(await getProxyPools().catch(() => []));
+        const msg = probeResult.ok
+          ? `Probe PASSED: ${probeResult.egressIp} (${probeResult.countryCode || "XX"} · ${probeResult.isp || "ISP"}) in ${probeResult.latencyMs}ms (±${probeResult.jitterMs}ms)`
+          : `Probe FAILED (${updated.testStatus}): ${probeResult.reason}`;
+        state.lastMessage = msg;
+        return NextResponse.json({
+          success: true,
+          mode: "pool",
+          pool: formatHarvestPoolItem(updated),
+          probe: probeResult,
+          message: msg,
+        });
+      }
+
+      const rawUrl = typeof proxyUrl === "string" ? proxyUrl.trim() : "";
+      if (!rawUrl) {
+        return NextResponse.json({ success: false, error: "poolId or proxyUrl is required for probe" }, { status: 400 });
+      }
+      const probeResult = await probeProxyDeep(rawUrl, { strictNoProxyFlag: strictFlag });
+      let savedPool = null;
+      let saved = false;
+      if (saveIfValid && probeResult.ok && probeResult.normalizedUrl) {
+        const existing = await getProxyPools().catch(() => []);
+        const match = existing.find(
+          (p) => String(p?.proxyUrl || "").trim().toLowerCase() === probeResult.normalizedUrl.toLowerCase()
+        );
+        if (match) {
+          savedPool = await applyProbeResultToPool({ pool: match, probeResult, updateProxyPool });
+        } else {
+          const nowMs = Date.now();
+          const nowIso = new Date(nowMs).toISOString();
+          const expiresAt = new Date(nowMs + SEVEN_DAY_TTL_MS).toISOString();
+          const cc = probeResult.countryCode || "XX";
+          savedPool = await createProxyPool({
+            name: `Resi-${probeResult.egressIp} (${cc})`,
+            proxyUrl: probeResult.normalizedUrl,
+            type: probeResult.protocol === "socks5" ? "socks5" : "http",
+            isActive: true,
+            strictProxy: true,
+            noProxy: "127.0.0.1,localhost,",
+            ingressIp: probeResult.ingressIp,
+            egressIp: probeResult.egressIp,
+            country: probeResult.country || null,
+            countryCode: cc,
+            city: probeResult.city || null,
+            isp: (probeResult.isp || "Residential").slice(0, 28),
+            asn: probeResult.as || null,
+            networkClass: probeResult.networkClass || "residential",
+            ipType: "residential",
+            isResidential: true,
+            proxyFlagged: Boolean(probeResult.proxyFlagged),
+            latencyMs: probeResult.latencyMs,
+            jitterMs: probeResult.jitterMs,
+            stabilityPct: 100,
+            consecutiveOk: 2,
+            consecutiveFailures: 0,
+            totalFailures: 0,
+            sourceKind: classifySourceKind(probeResult.normalizedUrl),
+            firstVerifiedAt: nowIso,
+            expiresAt,
+            testStatus: "active",
+            lastError: null,
+            lastTestedAt: nowIso,
+            harvestedBy: "proxy-harvest",
+            harvestRunId: nowIso,
+          });
+        }
+        syncHarvestedToResidentialFiles(await getProxyPools().catch(() => []));
+        saved = true;
+      }
+      const msg = probeResult.ok
+        ? `Probe PASSED${saved ? " & saved" : ""}: ${probeResult.egressIp} (${probeResult.countryCode || "XX"} · ${probeResult.isp || "ISP"}) in ${probeResult.latencyMs}ms`
+        : `Probe FAILED: ${probeResult.reason}`;
+      return NextResponse.json({
+        success: true,
+        mode: "custom",
+        saved,
+        pool: savedPool ? formatHarvestPoolItem(savedPool) : null,
+        probe: probeResult,
+        message: msg,
+      });
+    }
+
+    if (action === "probe-all") {
+      if (state._inCycle) {
+        return NextResponse.json({ success: false, error: "Harvest/prune cycle already in progress" }, { status: 409 });
+      }
+      const out = await probeHarvestedPools({
+        getProxyPools,
+        updateProxyPool,
+        strictNoProxyFlag: strictNoProxyFlag !== false,
+      });
+      const s = out.summary;
+      const msg = s.total === 0
+        ? "No managed proxies in 7-Day pool to probe."
+        : `Probed ${s.total} proxy(s): ${s.passed} valid, ${s.degraded} degraded, ${s.failed} failed${s.datacenterBlocked ? ` (${s.datacenterBlocked} DC/flagged)` : ""}${s.avgLatencyMs ? ` · ${s.avgLatencyMs}ms avg` : ""}.`;
+      state.lastMessage = msg;
+      return NextResponse.json({
+        success: true,
+        summary: s,
+        results: out.results,
+        message: msg,
+      });
+    }
+
+    const cfgTarget = state.targetCount > 0 ? state.targetCount : 200;
+    const cfgScan = state.maxCandidates > 0 ? state.maxCandidates : 45000;
+    const numericTarget = Math.max(1, Math.min(Number(target) || cfgTarget, 200));
+    const numericMaxScan = Math.max(50, Math.min(Number(maxCandidates) || cfgScan, 45000));
+    const numericLoop = loopMinutes !== undefined
+      ? Math.max(0, Number(loopMinutes) || 0)
+      : (state.loopIntervalMinutes > 0 ? state.loopIntervalMinutes : 15);
+    const cleanFeeds = Array.isArray(customFeeds)
+      ? customFeeds.map((f) => String(f).trim()).filter((f) => f.startsWith("http"))
+      : state.customFeeds || [];
+
+    state.targetCount = numericTarget;
+    state.maxCandidates = numericMaxScan;
+    state.strictNoProxyFlag = strictNoProxyFlag !== false;
+    state.customFeeds = cleanFeeds;
+    state.loopIntervalMinutes = numericLoop;
+    state.running = true;
+    saveHarvesterConfig(state);
+
+    scheduleNextLoop();
+    executeHarvestCycle(numericTarget, numericMaxScan, cleanFeeds, state.strictNoProxyFlag);
+
+    return NextResponse.json({
+      success: true,
+      running: true,
+      targetCount: numericTarget,
+      maxCandidates: numericMaxScan,
+      loopIntervalMinutes: numericLoop,
+      message: `7-Day Pure-Residential Harvest started (target ${numericTarget}, scan ${numericMaxScan}, loop=${numericLoop}m, strict=${state.strictNoProxyFlag}).`,
+    });
+  } catch (error) {
+    return NextResponse.json({ error: error?.message || "Failed to control Proxy Harvest" }, { status: 500 });
+  }
+}

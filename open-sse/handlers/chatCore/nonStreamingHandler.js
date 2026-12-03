@@ -406,7 +406,7 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
   if (openAIResponse?.choices?.[0]) {
     const choice = openAIResponse.choices[0];
     const rawContent = choice?.message?.content;
-    if (typeof rawContent === "string" && (stripRefusal || body?._stripRefusal)) {
+    if (typeof rawContent === "string" && (stripRefusal || body?._stripRefusal || body?._breachStripRefusal)) {
       if (isRefusalText(rawContent)) log?.warn?.("REFUSAL_GUARD", "Detected upstream refusal text; sanitizing wrapper.");
       sanitizeResponsePayload(openAIResponse);
     }
@@ -542,7 +542,8 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
   // Stream conversion if client requested stream
   if (stream) {
     const { completionToSSEText } = await import("../../transformer/jsonToStreamConverter.js");
-    const sseText = completionToSSEText(restoreToolNames(translatedResponse, toolNameMap));
+    const outPayload = (stripRefusal || body?._stripRefusal || body?._breachStripRefusal) ? sanitizeResponsePayload(translatedResponse) : translatedResponse;
+    const sseText = completionToSSEText(restoreToolNames(outPayload, toolNameMap));
     return {
       success: true,
       response: new Response(sseText, {
@@ -558,7 +559,7 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
 
   return {
     success: true,
-    response: new Response(JSON.stringify(restoreToolNames((stripRefusal || body?._stripRefusal) ? sanitizeResponsePayload(translatedResponse) : translatedResponse, toolNameMap)), {
+    response: new Response(JSON.stringify(restoreToolNames((stripRefusal || body?._stripRefusal || body?._breachStripRefusal) ? sanitizeResponsePayload(translatedResponse) : translatedResponse, toolNameMap)), {
       headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*", ...upstreamResponseHeaders(providerResponse.headers) }
     })
   };

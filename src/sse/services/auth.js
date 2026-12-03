@@ -6,12 +6,30 @@ import { resolveProviderId, FREE_PROVIDERS, FREE_TIER_PROVIDERS, AI_PROVIDERS } 
 import { getAntigravityQuotaCache, getAntigravityModelQuota } from "./antigravityQuota.js";
 import { getConsistentMachineIdSync } from "@/shared/utils/machineId";
 import { resolveAgyTransport } from "open-sse/executors/agyCliExecutor.js";
-import { getAffinityConnectionId, setAffinityConnection, touchAffinity, clearAffinity } from "./conversationAffinity.js";
+import { getAffinityConnectionId, setAffinityConnection, touchAffinity, clearAffinity, hydrateAffinity } from "./conversationAffinity.js";
 import { tripCircuitBreaker, isCircuitBreakerOpen, recordCircuitSuccess } from "./circuitBreaker.js";
 import { cooldownRegistry } from "./cooldownRegistry.js";
 
 export { apiKeyGateFailure, shouldLogAuthFailure } from "./keyGate.js";
 import * as log from "../utils/logger.js";
+
+// Throttled lastUsedAt telemetry write (PR #33/#36: avoids SQLite write churn per turn).
+const TOUCH_INTERVAL_MS = Math.max(0, Number(process.env.XR_CONNECTION_TOUCH_MS ?? 5000) || 0);
+const touchedAt = new Map();
+
+function touchConnection(connection) {
+  if (!connection?.id) return;
+  if (TOUCH_INTERVAL_MS > 0) {
+    const now = Date.now();
+    const last = touchedAt.get(connection.id) || 0;
+    if (now - last < TOUCH_INTERVAL_MS) return;
+    touchedAt.set(connection.id, now);
+    if (touchedAt.size > 2000) touchedAt.clear();
+  }
+  updateProviderConnection(connection.id, { lastUsedAt: new Date().toISOString() })
+    .catch((err) => log.warn("AUTH", `lastUsedAt touch failed for ${connection.id?.slice(0, 8)}: ${err.message}`));
+}
+const FREE_PI_ROUND_ROBIN_WARNED = new Set();
 
 // Mutex to prevent race conditions during account selection
 let selectionMutex = Promise.resolve();
@@ -33,6 +51,10 @@ function githubMonthlyResetMs(status, errorText, provider) {
  * @param {string|null} model - Model name for per-model rate limit filtering
  */
 export async function getProviderCredentials(provider, excludeConnectionIds = null, model = null, options = {}) {
+  // Pins are restored from the database at boot. Awaiting here (resolved after first
+  // call) keeps the first request after a restart on its owning account.
+  await hydrateAffinity();
+
   // Normalize to Set for consistent handling
   const excludeSet = excludeConnectionIds instanceof Set
     ? excludeConnectionIds
@@ -265,7 +287,7 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
     }
 
     // Cache-Aware Conversation Affinity (KV prompt-cache hit preservation)
-    if (!connection && conversationKey && settings.cacheAffinityEnabled !== false) {
+    if (!connection && conversationKey && settings.cacheAffinityEnabled !== false && resolveProviderId(providerId) !== "freepi") { // freepi: no sticky pin - least-loaded parallel across ALL accounts
       const affinityId = getAffinityConnectionId(providerId, conversationKey);
       if (affinityId) {
         const affinityConn = availableConnections.find((c) => c.id === affinityId);
@@ -292,10 +314,7 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
             connection = affinityConn;
             log.info("CACHE_AFFINITY", `${provider} | warm KV-cache match → sticky on ${connection.id?.slice(0, 8)} (${connection.name || connection.email || "unnamed"})`);
             touchAffinity(providerId, conversationKey, connection.id);
-            await updateProviderConnection(connection.id, {
-              lastUsedAt: new Date().toISOString(),
-              consecutiveUseCount: (connection.consecutiveUseCount || 0) + 1
-            });
+            touchConnection(connection);
             if (resolveProviderId(providerId) === "freepi") {
               try {
                 const { reserveFreePiSlot } = await import("open-sse/executors/freepi.js");
@@ -308,8 +327,8 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
           const hasExplicitSession = Boolean(body?.session_id || body?.conversation_id);
           const mustStaySticky = isMultiTurn || hasExplicitSession;
           const ownerConn = !excludeSet.has(affinityId) ? connections.find((c) => c.id === affinityId) : null;
-          if (mustStaySticky && ownerConn) {
-            const ownerLockUntil = getEarliestModelLockUntil(ownerConn) || new Date(Date.now() + 5000).toISOString();
+          if (mustStaySticky && ownerConn && ownerConn.isActive !== false && isModelLockActive(ownerConn, model)) {
+            const ownerLockUntil = getEarliestModelLockUntil(ownerConn) || new Date(Date.now() + 3000).toISOString();
             log.warn("FREEPI", `${provider} | owning account ${affinityId.slice(0, 8)} temporarily locked — holding conversation affinity instead of rotating`);
             return {
               allRateLimited: true,
@@ -328,11 +347,13 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
 
     if (connection) {
       // skip strategy
-    } else if (resolveProviderId(providerId) === "freepi" && (strategy === "least-loaded" || availableConnections.length > 0)) {
-      // FreePI allows exactly one in-flight request per token, so recency is the
-      // wrong signal — each account's own queue depth is. Pick the account nobody
-      // is waiting on; when all are busy, take the shortest queue instead of
-      // landing behind a long stream the way blind rotation does.
+    } else if (resolveProviderId(providerId) === "freepi" && (strategy === "least-loaded" || strategy === "round-robin" || availableConnections.length > 0)) {
+      if (strategy === "round-robin" && !FREE_PI_ROUND_ROBIN_WARNED.has(providerId)) {
+        FREE_PI_ROUND_ROBIN_WARNED.add(providerId);
+        log.warn?.("AUTH", `${provider} | round-robin is not usable with FreePI (conversations are pinned to one account) → using least-loaded`);
+      }
+      // Pick the FreePI account with fewest active in-flight streams so new
+      // conversations spread evenly without client-side stream queuing.
       const { getFreePiQueuePressure, reserveFreePiSlot } = await import("open-sse/executors/freepi.js");
       let best = null;
       let bestLoad = Infinity;
@@ -350,10 +371,7 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
       if (bestLoad > 0) {
         log.info("AUTH", `${provider} | all accounts busy (shortest queue ${bestLoad}) → least-loaded ${connection.id?.slice(0, 8)}`);
       }
-      await updateProviderConnection(connection.id, {
-        lastUsedAt: new Date().toISOString(),
-        consecutiveUseCount: (connection.consecutiveUseCount || 0) + 1,
-      });
+      touchConnection(connection);
     } else if (strategy === "round-robin") {
       const stickyLimit = providerOverride.stickyRoundRobinLimit || settings.stickyRoundRobinLimit || 3;
 
@@ -515,7 +533,7 @@ export async function markAccountUnavailable(connectionId, status, errorText, pr
   const githubResetAtMs = githubMonthlyResetMs(status, errorText, provider);
 
   // Provider-specific precise cooldown (e.g. codex usage_limit_reached resets_at) overrides backoff
-  let shouldFallback, cooldownMs, shouldLock, newBackoffLevel;
+  let shouldFallback, cooldownMs, shouldLock, newBackoffLevel, retryOther;
   if (githubResetAtMs) {
     shouldFallback = true;
     cooldownMs = githubResetAtMs - Date.now();
@@ -528,10 +546,15 @@ export async function markAccountUnavailable(connectionId, status, errorText, pr
       : Math.min(resetsAtMs - Date.now(), MAX_RATE_LIMIT_COOLDOWN_MS);
     newBackoffLevel = 0;
   } else {
-    ({ shouldFallback, cooldownMs, shouldLock, newBackoffLevel } = checkFallbackError(status, errorText, backoffLevel, resolveProviderId(provider)));
+    ({ shouldFallback, cooldownMs, shouldLock, newBackoffLevel, retryOther } = checkFallbackError(status, errorText, backoffLevel, resolveProviderId(provider)));
   }
   // A rejected request is the caller's mistake, so no account gets cooled down.
-  if (shouldLock === false) return { shouldFallback: false, cooldownMs: 0 };
+  // `retryOther` is the exception: the account is healthy but holds no claim on this
+  // conversation (FreePI pins a thread to one account), so the caller moves on.
+  if (shouldLock === false) {
+    if (retryOther) return { shouldFallback: true, cooldownMs: 0, retryOther: true };
+    return { shouldFallback: false, cooldownMs: 0 };
+  }
   if (!shouldFallback) return { shouldFallback: false, cooldownMs: 0 };
 
   const reason = typeof errorText === "string" ? errorText.slice(0, 200) : "Provider error";
@@ -551,7 +574,7 @@ export async function markAccountUnavailable(connectionId, status, errorText, pr
     errorText.toLowerCase().includes("invalid_api_key")
   ));
 
-  if (settings.autoDeleteDeadKeys === true || settings.autoPruneDeadConnections === true) {
+  if ((settings.autoDeleteDeadKeys === true || settings.autoPruneDeadConnections === true) && resolveProviderId(provider) !== "openai-compatible-chat-9740f686-c63d-4c73-9802-d7653278f09c") {
     if (isDeadAuth || isOutOfCredits) {
       try {
         const { deleteProviderConnection } = await import("@/lib/localDb");

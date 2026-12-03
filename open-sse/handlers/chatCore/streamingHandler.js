@@ -14,7 +14,7 @@ import { SSE_HEADERS_CORS as SSE_HEADERS } from "../../utils/sseConstants.js";
 import { calledModelName } from "../../utils/modelAlias.js";
 import { upstreamResponseHeaders } from "../../utils/upstreamHeaders.js";
 import { createErrorResult } from "../../utils/error.js";
-import { createRefusalSanitizerStream } from "../../rtk/refusalGuard.js";
+import { createRefusalScrubber } from "../../rtk/refusalShield.js";
 
 // Codex returns Responses API SSE → which client format to translate INTO, by request sourceFormat.
 // Gemini-family all map to ANTIGRAVITY decoder; unknown sources fall back to OPENAI.
@@ -122,10 +122,11 @@ export async function handleStreamingResponse({ providerResponse, provider, mode
     emptyStreamTriggered = true;
     return baseEmptyStreamTerminal(message);
   };
-  let transformedBody = pipeWithDisconnect(providerResponse, transformStream, streamController, onAbortTerminal, stallTimeoutMs, emptyStreamTerminal);
-  if (stripRefusal || body?._stripRefusal) {
-    transformedBody = transformedBody.pipeThrough(createRefusalSanitizerStream(sourceFormat));
-  }
+  const shouldScrub = Boolean(stripRefusal || body?._stripRefusal || body?._breachStripRefusal);
+  const shieldStream = shouldScrub
+    ? { writable: transformStream.writable, readable: transformStream.readable.pipeThrough(createRefusalScrubber()) }
+    : transformStream;
+  let transformedBody = pipeWithDisconnect(providerResponse, shieldStream, streamController, onAbortTerminal, stallTimeoutMs, emptyStreamTerminal);
   const peekReader = transformedBody.getReader();
   const textDecoder = new TextDecoder();
   const bufferedChunks = [];

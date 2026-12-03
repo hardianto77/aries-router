@@ -1,17 +1,21 @@
 import { NextResponse } from "next/server";
 import { createProxyPool, getProxyPools, getProviderConnections, updateProviderConnection, updateProxyPool, deleteProxyPools } from "@/models";
 import {
+  SEVEN_DAY_TTL_MS,
   classifyAsnStrict,
+  classifySourceKind,
   distributeHarvestedFairlyToProviders,
   fetchFeedCandidates,
   lookupAsnBatch,
-  probeProxyStrict,
+  probeProxyMultiPass,
   pruneAndVerifyHarvestedPools,
+  recordCooldownProxies,
   runWithConcurrency,
   subnet24,
   syncHarvestedToResidentialFiles,
   tcpPrecheck,
-} from "@/lib/network/pureResidentialHarvester.js";
+} from "@/lib/network/harvestCore.js";
+import { getHarvesterState } from "@/lib/network/harvestCore.js";
 
 export const dynamic = "force-dynamic";
 
@@ -19,8 +23,8 @@ export async function POST(request) {
   try {
     let body = {};
     try { body = await request.json(); } catch {}
-    const targetCount = Math.max(1, Math.min(Number(body.count) || 10, 80));
-    const maxScan = Math.max(100, Math.min(Number(body.maxScan) || 1500, 10000));
+    const targetCount = Math.max(1, Math.min(Number(body.count) || 40, 200));
+    const maxScan = Math.max(100, Math.min(Number(body.maxScan) || 1500, 60000));
     const strictNoProxyFlag = body.strictNoProxyFlag !== false;
     const runId = new Date().toISOString();
 
@@ -47,6 +51,7 @@ export async function POST(request) {
     const candidates = await fetchFeedCandidates(maxScan);
     const unadded = candidates.filter((u) => !existingUrls.has(u.toLowerCase()));
     const probePassed = [];
+    const rateLimited = [];
     const probeLimit = Math.max(targetCount * 4, 30);
 
     const scanDeadline = Date.now() + 28000;
@@ -57,11 +62,16 @@ export async function POST(request) {
         if (probePassed.length >= probeLimit || Date.now() >= scanDeadline) return;
         if (!(await tcpPrecheck(proxyUrl, 700))) return;
         if (Date.now() >= scanDeadline) return;
-        const res = await probeProxyStrict(proxyUrl, 1800);
+        const res = await probeProxyMultiPass(proxyUrl, 2, 1800);
         if (res.ok) probePassed.push(res);
+        else if (res.rateLimited) rateLimited.push({ url: proxyUrl, reason: res.reason || "HTTP 429" });
       },
       () => probePassed.length >= probeLimit || Date.now() >= scanDeadline
     );
+
+    if (rateLimited.length > 0) {
+      recordCooldownProxies(rateLimited);
+    }
 
     const ips = Array.from(new Set(probePassed.flatMap((r) => [r.ingressIp, r.egressIp]).filter(Boolean)));
     const asnMap = ips.length ? await lookupAsnBatch(ips) : {};
@@ -69,6 +79,9 @@ export async function POST(request) {
 
     const added = [];
     let datacenterBlocked = 0;
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const expiresAt = new Date(nowMs + SEVEN_DAY_TTL_MS).toISOString();
 
     for (const r of probePassed) {
       if (added.length >= targetCount) break;
@@ -92,7 +105,7 @@ export async function POST(request) {
         proxyUrl: r.proxyUrl,
         type: r.protocol === "socks5" ? "socks5" : "http",
         isActive: true,
-        strictProxy: false,
+        strictProxy: true,
         noProxy: "127.0.0.1,localhost,",
         ingressIp: r.ingressIp,
         egressIp: r.egressIp,
@@ -108,9 +121,13 @@ export async function POST(request) {
         latencyMs: r.latencyMs,
         jitterMs: r.jitterMs,
         stabilityPct: 100,
+        consecutiveOk: r.passesOk || 2,
+        sourceKind: classifySourceKind(r.proxyUrl),
+        firstVerifiedAt: nowIso,
+        expiresAt,
         testStatus: "active",
         lastError: null,
-        lastTestedAt: new Date().toISOString(),
+        lastTestedAt: nowIso,
         harvestedBy: "proxy-harvest",
         harvestRunId: runId,
       });
@@ -123,11 +140,12 @@ export async function POST(request) {
       getProviderConnections,
       updateProviderConnection,
     }).catch(() => null);
-    if (global._ariesHarvesterState && added.length > 0) {
-      global._ariesHarvesterState.currentRunId = runId;
-      global._ariesHarvesterState.lastRunAt = runId;
-      global._ariesHarvesterState.lastAdded = added.length;
-      global._ariesHarvesterState.lastMessage = `Added ${added.length} pure-residential proxies from Proxy Pools (${distStats ? `${distStats.providersCovered} providers synced` : "synced"}).`;
+    const harvState = getHarvesterState();
+    if (harvState && added.length > 0) {
+      harvState.currentRunId = runId;
+      harvState.lastRunAt = runId;
+      harvState.lastAdded = added.length;
+      harvState.lastMessage = `Added ${added.length} 7-Day pure-residential proxies (${distStats ? `${distStats.providersCovered} providers synced` : "synced"}).`;
     }
 
     return NextResponse.json({

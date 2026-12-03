@@ -4,7 +4,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { ProxyAgent, fetch as undiciFetch } from "undici";
 import { getProviderConnections, getProxyPools, updateProviderConnection, updateProxyPool, deleteProxyPools } from "@/models";
-import { pruneAndVerifyHarvestedPools, syncHarvestedToResidentialFiles, distributeHarvestedFairlyToProviders } from "@/lib/network/pureResidentialHarvester.js";
+import { pruneAndVerifyHarvestedPools, syncHarvestedToResidentialFiles, distributeHarvestedFairlyToProviders } from "@/lib/network/harvestCore.js";
 
 const run = promisify(execFile);
 export const dynamic = "force-dynamic";

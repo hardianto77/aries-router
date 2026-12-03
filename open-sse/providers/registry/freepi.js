@@ -67,6 +67,7 @@ export default {
     { id: "qwen3.7-flash", name: "Qwen 3.7 Flash" },
     { id: "solar-mini-4", name: "Solar Mini 4" },
     { id: "solar-pro-4", name: "Solar Pro 4" },
+    { id: "amazon-ergo-1.0", name: "Amazon Ergo" },
     { id: "abliterated-large-flash", name: "Abliterated Large Flash" },
     { id: "abliterated-large-v2", name: "Abliterated Large V2" },
     { id: "gemma-4-uncensored", name: "Gemma 4 Uncensored" },

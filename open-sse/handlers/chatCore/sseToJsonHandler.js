@@ -409,7 +409,7 @@ export async function handleForcedSSEToJson({ providerResponse, sourceFormat, ta
       // Client is Responses API → return as-is
       if (sourceFormat === FORMATS.OPENAI_RESPONSES) {
         applyModelAlias(jsonResponse, alias);
-        if (stripRefusal || body?._stripRefusal) sanitizeResponsePayload(jsonResponse);
+        if (stripRefusal || body?._stripRefusal || body?._breachStripRefusal) sanitizeResponsePayload(jsonResponse);
         return { success: true, response: new Response(JSON.stringify(restoreToolNames(jsonResponse, toolNameMap)), { headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" } }) };
       }
 
@@ -471,7 +471,7 @@ export async function handleForcedSSEToJson({ providerResponse, sourceFormat, ta
         finalResp = openAICompletionToClaudeMessage(finalResp);
       }
 
-      if (stripRefusal || body?._stripRefusal) sanitizeResponsePayload(finalResp);
+      if (stripRefusal || body?._stripRefusal || body?._breachStripRefusal) sanitizeResponsePayload(finalResp);
       return { success: true, response: new Response(JSON.stringify(restoreToolNames(finalResp, toolNameMap)), { headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" } }) };
     } catch (err) {
       console.error("[ChatCore] Responses API SSE→JSON failed:", err);
@@ -563,7 +563,7 @@ export async function handleForcedSSEToJson({ providerResponse, sourceFormat, ta
         ? openAICompletionToClaudeMessage(parsed)
         : parsed;
 
-    if (stripRefusal || body?._stripRefusal) sanitizeResponsePayload(finalBody);
+    if (stripRefusal || body?._stripRefusal || body?._breachStripRefusal) sanitizeResponsePayload(finalBody);
     return { success: true, response: new Response(JSON.stringify(restoreToolNames(finalBody, toolNameMap)), { headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" } }) };
   } catch (err) {
     console.error("[ChatCore] Chat Completions SSE→JSON failed:", err);

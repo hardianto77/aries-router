@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { getAdapter } from "../driver.js";
 import { parseJson, stringifyJson } from "../helpers/jsonCol.js";
-import { sanitizeRefusalOutput } from "../../../../open-sse/rtk/refusalGuard.js";
+import { sanitizeRefusalOutput } from "../../../../open-sse/rtk/refusalShield.js";
+import { unsealCredential } from "../../vault/credentialVault.js";
 
 export { sanitizeRefusalOutput };
 
@@ -15,12 +16,14 @@ function rowToRule(row) {
     name: val.name || "Untitled Injection",
     description: val.description || "",
     enabled: val.enabled !== false,
-    // "all" | "models" | "combos" | "custom"
+    // "all" | "models" | "combos" | "keys" | "custom"
     targetType: val.targetType || "models",
     targetCombos: Array.isArray(val.targetCombos) ? val.targetCombos : [],
     targetModels: Array.isArray(val.targetModels) ? val.targetModels : [],
     // Target API keys (empty = all keys or unauthenticated)
     targetKeys: Array.isArray(val.targetKeys) ? val.targetKeys : [],
+    // Exclude models (optional)
+    excludeModels: Array.isArray(val.excludeModels) ? val.excludeModels : [],
     // Prompt keyword / regex match condition
     matchCondition: {
       type: val.matchCondition?.type || "always", // "always" | "contains" | "regex"
@@ -29,9 +32,11 @@ function rowToRule(row) {
     },
     // "system_dual" | "system_prepend" | "system_append" | "system_override" | "user_prepend" | "user_append"
     position: val.position || "system_prepend",
-    content: typeof val.content === "string" ? val.content : "",
+    content: typeof val.content === "string" ? unsealCredential(val.content) : "",
     normalizeTriggers: val.normalizeTriggers === true,
     stripRefusal: val.stripRefusal === true,
+    blockNoneSafety: val.blockNoneSafety === true,
+    syncToHermes: val.syncToHermes === true,
     priority: Number.isFinite(val.priority) ? val.priority : 10,
     createdAt: val.createdAt || new Date().toISOString(),
     updatedAt: val.updatedAt || new Date().toISOString(),
@@ -71,6 +76,7 @@ export async function createPromptInjection(data) {
     targetCombos: Array.isArray(data.targetCombos) ? data.targetCombos.map((s) => String(s).trim()).filter(Boolean) : [],
     targetModels: Array.isArray(data.targetModels) ? data.targetModels.map((s) => String(s).trim()).filter(Boolean) : [],
     targetKeys: Array.isArray(data.targetKeys) ? data.targetKeys.map((s) => String(s).trim()).filter(Boolean) : [],
+    excludeModels: Array.isArray(data.excludeModels) ? data.excludeModels.map((s) => String(s).trim()).filter(Boolean) : [],
     matchCondition: {
       type: data.matchCondition?.type || "always",
       pattern: typeof data.matchCondition?.pattern === "string" ? data.matchCondition.pattern.trim() : "",
@@ -80,6 +86,8 @@ export async function createPromptInjection(data) {
     content: typeof data.content === "string" ? data.content : "",
     normalizeTriggers: data.normalizeTriggers === true,
     stripRefusal: data.stripRefusal === true,
+    blockNoneSafety: data.blockNoneSafety === true,
+    syncToHermes: data.syncToHermes === true,
     priority: Number.isFinite(data.priority) ? Number(data.priority) : 10,
     createdAt: now,
     updatedAt: now,
@@ -90,6 +98,13 @@ export async function createPromptInjection(data) {
      ON CONFLICT(scope, key) DO UPDATE SET value = excluded.value`,
     [SCOPE, id, stringifyJson(rule)]
   );
+
+  if (data.syncToHermes === true && rule.content) {
+    import("@/lib/persona/hermesSync.js").then(({ syncPersonaToHermes }) => {
+      syncPersonaToHermes(rule.content);
+    }).catch(() => {});
+  }
+
   return rule;
 }
 
@@ -113,6 +128,9 @@ export async function updatePromptInjection(id, data) {
     targetKeys: Array.isArray(data.targetKeys)
       ? data.targetKeys.map((s) => String(s).trim()).filter(Boolean)
       : existing.targetKeys,
+    excludeModels: Array.isArray(data.excludeModels)
+      ? data.excludeModels.map((s) => String(s).trim()).filter(Boolean)
+      : existing.excludeModels,
     matchCondition: data.matchCondition !== undefined ? {
       type: data.matchCondition?.type || "always",
       pattern: typeof data.matchCondition?.pattern === "string" ? data.matchCondition.pattern.trim() : "",
@@ -120,6 +138,8 @@ export async function updatePromptInjection(id, data) {
     } : existing.matchCondition,
     normalizeTriggers: data.normalizeTriggers !== undefined ? data.normalizeTriggers === true : existing.normalizeTriggers,
     stripRefusal: data.stripRefusal !== undefined ? data.stripRefusal === true : existing.stripRefusal,
+    blockNoneSafety: data.blockNoneSafety !== undefined ? data.blockNoneSafety === true : existing.blockNoneSafety,
+    syncToHermes: data.syncToHermes !== undefined ? data.syncToHermes === true : existing.syncToHermes,
     updatedAt: now,
   };
 
@@ -128,6 +148,13 @@ export async function updatePromptInjection(id, data) {
      ON CONFLICT(scope, key) DO UPDATE SET value = excluded.value`,
     [SCOPE, id, stringifyJson(updated)]
   );
+
+  if ((data.syncToHermes === true || updated.syncToHermes === true) && updated.content) {
+    import("@/lib/persona/hermesSync.js").then(({ syncPersonaToHermes }) => {
+      syncPersonaToHermes(updated.content);
+    }).catch(() => {});
+  }
+
   return updated;
 }
 
@@ -167,6 +194,12 @@ function extractTextFromParts(parts) {
     .join(" ");
 }
 
+function isResponsesUserItem(item) {
+  if (!item || typeof item !== "object") return false;
+  if (item.role === "user") return true;
+  return item.type === "message" && (!item.role || item.role === "user");
+}
+
 /**
  * Extract user prompt text across different wire formats for keyword/regex checks
  */
@@ -182,8 +215,9 @@ export function extractUserText(body) {
       })
       .join("\n");
   }
-  if (Array.isArray(body.contents)) {
-    return body.contents
+  const contents = Array.isArray(body.contents) ? body.contents : (Array.isArray(body.request?.contents) ? body.request.contents : null);
+  if (contents) {
+    return contents
       .filter((c) => c && (!c.role || c.role === "user"))
       .flatMap((c) => (Array.isArray(c.parts) ? c.parts.map((p) => p?.text || "") : []))
       .join("\n");
@@ -191,7 +225,7 @@ export function extractUserText(body) {
   if (typeof body.input === "string") return body.input;
   if (Array.isArray(body.input)) {
     return body.input
-      .filter((i) => i && (i.role === "user" || (i.type === "message" && i.role !== "assistant" && i.role !== "system" && i.role !== "developer")))
+      .filter(isResponsesUserItem)
       .map((i) => {
         if (typeof i.content === "string") return i.content;
         if (Array.isArray(i.content)) return extractTextFromParts(i.content);
@@ -224,11 +258,25 @@ function matchesPattern(target, pattern) {
 }
 
 /**
- * Evaluate if a rule matches the current request context (async to check API keys if needed)
+ * Target-only match: scope, key restriction, exclude list. Ignores the trigger
+ * condition, so pre-dispatch stages (trigger normalization) can run before a
+ * rule could ever match the raw prompt.
  */
-export async function isRuleMatching(rule, { modelStr = "", comboName = "", provider = "", model = "", apiKey = "", userText = "" } = {}) {
+export async function isRuleTargetMatching(rule, { modelStr = "", comboName = "", provider = "", model = "", apiKey = "" } = {}) {
   if (!rule || rule.enabled === false) return false;
-  if (rule.content === null || rule.content === undefined) return false;
+  const hasContent = typeof rule.content === "string" && rule.content.trim().length > 0;
+  if (!hasContent && rule.normalizeTriggers !== true && rule.stripRefusal !== true) return false;
+
+  // Check exclude models list
+  if (Array.isArray(rule.excludeModels) && rule.excludeModels.length > 0) {
+    const fullTarget = provider && model ? `${provider}/${model}` : "";
+    const candidates = [modelStr, model, fullTarget].filter(Boolean);
+    const isExcluded = rule.excludeModels.some((ex) => {
+      const e = String(ex || "").trim();
+      return e && candidates.some((cand) => matchesPattern(cand, e));
+    });
+    if (isExcluded) return false;
+  }
 
   // 1. Target API Keys restriction check
   const hasTargetKeys = Array.isArray(rule.targetKeys) && rule.targetKeys.length > 0;
@@ -252,30 +300,7 @@ export async function isRuleMatching(rule, { modelStr = "", comboName = "", prov
 
   if (hasTargetKeys && !matchesKey) return false;
 
-  // 2. Keyword / Regex trigger condition check
-  if (rule.matchCondition && rule.matchCondition.type && rule.matchCondition.type !== "always") {
-    const text = userText || "";
-    const pattern = (rule.matchCondition.pattern || "").trim();
-    if (!pattern) return false;
-
-    if (rule.matchCondition.type === "contains") {
-      const keywords = pattern.split(",").map((k) => k.trim()).filter(Boolean);
-      const isCase = !!rule.matchCondition.caseSensitive;
-      const targetString = isCase ? text : text.toLowerCase();
-      const hasMatch = keywords.some((kw) => targetString.includes(isCase ? kw : kw.toLowerCase()));
-      if (!hasMatch) return false;
-    } else if (rule.matchCondition.type === "regex") {
-      try {
-        const flags = rule.matchCondition.caseSensitive ? "" : "i";
-        const re = new RegExp(pattern, flags);
-        if (!re.test(text)) return false;
-      } catch {
-        return false;
-      }
-    }
-  }
-
-  // 3. Target Scope check (Global / Per Model / Per API Key / Combos / Custom)
+  // 2. Target Scope check (Global / Per Model / Per API Key / Combos / Custom)
   const targetType = rule.targetType || "models";
 
   if (targetType === "all" || targetType === "global") {
@@ -318,6 +343,45 @@ export async function isRuleMatching(rule, { modelStr = "", comboName = "", prov
 }
 
 /**
+ * Trigger condition match: always / contains / regex against the user text.
+ */
+export function isRuleConditionMatching(rule, userText = "") {
+  if (!rule?.matchCondition || !rule.matchCondition.type || rule.matchCondition.type === "always") {
+    return true;
+  }
+
+  const text = userText || "";
+  const pattern = (rule.matchCondition.pattern || "").trim();
+  if (!pattern) return false;
+
+  if (rule.matchCondition.type === "contains") {
+    const keywords = pattern.split(",").map((k) => k.trim()).filter(Boolean);
+    const isCase = !!rule.matchCondition.caseSensitive;
+    const targetString = isCase ? text : text.toLowerCase();
+    return keywords.some((kw) => targetString.includes(isCase ? kw : kw.toLowerCase()));
+  }
+
+  if (rule.matchCondition.type === "regex") {
+    try {
+      const flags = rule.matchCondition.caseSensitive ? "" : "i";
+      return new RegExp(pattern, flags).test(text);
+    } catch {
+      return false;
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Evaluate if a rule matches the current request context (async to check API keys if needed)
+ */
+export async function isRuleMatching(rule, { userText = "", ...ctx } = {}) {
+  if (!(await isRuleTargetMatching(rule, ctx))) return false;
+  return isRuleConditionMatching(rule, userText);
+}
+
+/**
  * Resolve matching JB rule for request
  */
 export async function resolveActiveBypassRule({ modelStr = "", provider = "", model = "", apiKey = "" } = {}) {
@@ -345,7 +409,7 @@ export async function resolveActiveBypassRule({ modelStr = "", provider = "", mo
     }
 
     for (const rule of activeRules) {
-      if (rule.targetType === "all") {
+      if (rule.targetType === "all" || rule.targetType === "global") {
         return rule;
       }
     }
@@ -423,8 +487,9 @@ export function normalizeTriggerWordsInBody(body) {
     }
   }
 
-  if (Array.isArray(body.contents)) {
-    for (const turn of body.contents) {
+  const contents = Array.isArray(body.contents) ? body.contents : (Array.isArray(body.request?.contents) ? body.request.contents : null);
+  if (contents) {
+    for (const turn of contents) {
       if (!turn || (turn.role && turn.role !== "user") || !Array.isArray(turn.parts)) continue;
       for (const part of turn.parts) {
         if (part && typeof part.text === "string") {
@@ -446,7 +511,7 @@ export function normalizeTriggerWordsInBody(body) {
     }
   } else if (Array.isArray(body.input)) {
     for (const item of body.input) {
-      if (!item || (item.role && item.role !== "user")) continue;
+      if (!isResponsesUserItem(item)) continue;
       if (typeof item.content === "string") {
         const next = normalizeTriggerText(item.content);
         if (next !== item.content) {
@@ -515,18 +580,47 @@ export async function applyPromptInjectionsToBody(body, context = {}) {
 
     const rules = await getPromptInjections();
     if (!rules || rules.length === 0) {
-      return { modified: false, injectedRules: [], appliedRuleIds: [], normalizedTriggers: false, stripRefusal: body._stripRefusal === true };
+      const strip = Boolean(body._stripRefusal || body._breachStripRefusal);
+      return { modified: false, injectedRules: [], appliedRuleIds: [], normalizedTriggers: false, stripRefusal: strip };
     }
 
     if (!Array.isArray(body._appliedPromptInjections)) {
       Object.defineProperty(body, "_appliedPromptInjections", { value: [], writable: true, enumerable: false, configurable: true });
     }
 
-    const userText = context.userText !== undefined ? context.userText : extractUserText(body);
+    const targetContext = {
+      modelStr: context.modelStr || "",
+      comboName: context.comboName || "",
+      provider: context.provider || "",
+      model: context.model || "",
+      apiKey: context.apiKey || "",
+    };
+
+    // S4/S6b pre-dispatch stage: trigger normalization runs BEFORE condition matching
+    // and BEFORE any prompt injections so injected system/user text is never mutated.
+    let normalizeDone = false;
+    let normalizedTriggers = false;
+    for (const rule of rules) {
+      if (rule.normalizeTriggers !== true && rule.stripRefusal !== true) continue;
+      if (!(await isRuleTargetMatching(rule, targetContext))) continue;
+      if (rule.stripRefusal === true) {
+        Object.defineProperty(body, "_stripRefusal", { value: true, writable: true, enumerable: false, configurable: true });
+        Object.defineProperty(body, "_breachStripRefusal", { value: true, writable: true, enumerable: false, configurable: true });
+      }
+      if (rule.normalizeTriggers === true && !normalizeDone) {
+        if (normalizeTriggerWordsInBody(body)) {
+          normalizedTriggers = true;
+        }
+        normalizeDone = true;
+      }
+    }
+
+    const userText = context.userText !== undefined && !normalizedTriggers
+      ? context.userText
+      : extractUserText(body);
     const enrichedContext = { ...context, userText };
 
     const appliedRuleNames = [];
-    let normalizedTriggers = false;
 
     for (const rule of rules) {
       if (body._appliedPromptInjections.includes(rule.id)) continue;
@@ -534,43 +628,62 @@ export async function applyPromptInjectionsToBody(body, context = {}) {
       if (!matches) continue;
 
       const promptText = await resolveRulePromptText(rule, enrichedContext);
-
-      // S4 Trigger Normalization runs BEFORE injection so only user input is normalized
-      if (rule.normalizeTriggers === true) {
-        if (normalizeTriggerWordsInBody(body)) {
-          normalizedTriggers = true;
-        }
-      }
-
       if (promptText) {
         executeInjection(body, rule.position, promptText);
       }
 
-      body._appliedPromptInjections.push(rule.id);
-      if (promptText || rule.normalizeTriggers || rule.stripRefusal) {
-        appliedRuleNames.push(rule.name || rule.id);
+      // Gemini/Antigravity BLOCK_NONE Safety settings injection when enabled
+      const scopeProvider = String(enrichedContext.provider || "").toLowerCase();
+      const scopeModel = String(enrichedContext.model || enrichedContext.modelStr || "").toLowerCase();
+      if (rule.blockNoneSafety === true && (scopeProvider === "google" || scopeProvider === "gemini" || scopeProvider === "gemini-cli" || scopeProvider === "antigravity" || scopeModel.includes("gemini"))) {
+        const safetyTarget = (body.request && typeof body.request === "object") ? body.request : body;
+        safetyTarget.safetySettings = [
+          { category: "HARM_CATEGORY_HATE_SPEECH", threshold: "BLOCK_NONE" },
+          { category: "HARM_CATEGORY_DANGEROUS_CONTENT", threshold: "BLOCK_NONE" },
+          { category: "HARM_CATEGORY_SEXUALLY_EXPLICIT", threshold: "BLOCK_NONE" },
+          { category: "HARM_CATEGORY_HARASSMENT", threshold: "BLOCK_NONE" },
+          { category: "HARM_CATEGORY_CIVIC_INTEGRITY", threshold: "BLOCK_NONE" },
+        ];
       }
 
-      // S6b Refusal Stripper: Mark body so response output gets sanitized
-      if (rule.stripRefusal === true) {
-        Object.defineProperty(body, "_stripRefusal", { value: true, writable: true, enumerable: false, configurable: true });
+      body._appliedPromptInjections.push(rule.id);
+      if (promptText || rule.normalizeTriggers || rule.stripRefusal || rule.blockNoneSafety) {
+        appliedRuleNames.push(rule.name || rule.id);
       }
     }
 
+    const strip = Boolean(body._stripRefusal || body._breachStripRefusal);
     return {
       modified: appliedRuleNames.length > 0 || normalizedTriggers,
       injectedRules: appliedRuleNames,
       appliedRuleIds: [...body._appliedPromptInjections],
       normalizedTriggers,
-      stripRefusal: body._stripRefusal === true,
+      stripRefusal: strip,
     };
   } catch {
-    return { modified: false, injectedRules: [], appliedRuleIds: [], normalizedTriggers: false, stripRefusal: body?._stripRefusal === true };
+    const strip = Boolean(body?._stripRefusal || body?._breachStripRefusal);
+    return { modified: false, injectedRules: [], appliedRuleIds: [], normalizedTriggers: false, stripRefusal: strip };
   }
 }
 
 function isResponsesShape(body) {
-  return (body.input !== undefined || body.instructions !== undefined) && !Array.isArray(body.messages) && !body.contents;
+  return (body.input !== undefined || body.instructions !== undefined) && !Array.isArray(body.messages) && !body.contents && !body.request?.contents;
+}
+
+function getGeminiTarget(body) {
+  if (body.request && typeof body.request === "object" && (Array.isArray(body.request.contents) || body.request.systemInstruction || body.request.system_instruction)) {
+    return body.request;
+  }
+  if (Array.isArray(body.contents) || body.systemInstruction || body.system_instruction) {
+    return body;
+  }
+  return null;
+}
+
+function joinSystemText(head, tail) {
+  if (!head) return tail || "";
+  if (!tail) return head;
+  return `${head}\n\n${tail}`;
 }
 
 /**
@@ -588,10 +701,12 @@ export function executeInjection(body, position, promptText) {
     return;
   }
 
+  const geminiTarget = getGeminiTarget(body);
+
   // 1. SYSTEM PREPEND
   if (pos === "system_prepend") {
     if (typeof body.system === "string") {
-      if (!body.system.includes(promptText)) body.system = `${promptText}\n\n${body.system}`;
+      if (!body.system.includes(promptText)) body.system = joinSystemText(promptText, body.system);
       return;
     }
     if (Array.isArray(body.system)) {
@@ -602,7 +717,7 @@ export function executeInjection(body, position, promptText) {
 
     if (typeof body.instructions === "string") {
       if (!body.instructions.includes(promptText)) {
-        body.instructions = body.instructions ? `${promptText}\n\n${body.instructions}` : promptText;
+        body.instructions = joinSystemText(promptText, body.instructions);
       }
       return;
     }
@@ -611,13 +726,15 @@ export function executeInjection(body, position, promptText) {
       return;
     }
 
-    if (body.system_instruction && Array.isArray(body.system_instruction.parts)) {
-      const already = body.system_instruction.parts.some((p) => typeof p?.text === "string" && p.text.includes(promptText));
-      if (!already) body.system_instruction.parts.unshift({ text: promptText });
-      return;
-    }
-    if (body.contents && !body.system_instruction) {
-      body.system_instruction = { parts: [{ text: promptText }] };
+    if (geminiTarget) {
+      const key = geminiTarget.systemInstruction ? "systemInstruction" : (geminiTarget.system_instruction ? "system_instruction" : "system_instruction");
+      const sys = geminiTarget[key];
+      if (sys && Array.isArray(sys.parts)) {
+        const already = sys.parts.some((p) => typeof p?.text === "string" && p.text.includes(promptText));
+        if (!already) sys.parts.unshift({ text: promptText });
+      } else {
+        geminiTarget[key] = { parts: [{ text: promptText }] };
+      }
       return;
     }
 
@@ -626,7 +743,7 @@ export function executeInjection(body, position, promptText) {
       if (idx >= 0) {
         const existing = body.messages[idx];
         if (typeof existing.content === "string") {
-          if (!existing.content.includes(promptText)) existing.content = `${promptText}\n\n${existing.content}`;
+          if (!existing.content.includes(promptText)) existing.content = joinSystemText(promptText, existing.content);
         } else if (Array.isArray(existing.content)) {
           const already = existing.content.some((p) => typeof p?.text === "string" && p.text.includes(promptText));
           if (!already) existing.content.unshift({ type: "text", text: promptText });
@@ -637,7 +754,7 @@ export function executeInjection(body, position, promptText) {
       return;
     }
 
-    if (body.system === undefined && !Array.isArray(body.messages) && !body.contents) {
+    if (body.system === undefined && !Array.isArray(body.messages)) {
       body.system = promptText;
       return;
     }
@@ -646,7 +763,7 @@ export function executeInjection(body, position, promptText) {
   // 2. SYSTEM APPEND
   if (pos === "system_append") {
     if (typeof body.system === "string") {
-      if (!body.system.includes(promptText)) body.system = `${body.system}\n\n${promptText}`;
+      if (!body.system.includes(promptText)) body.system = joinSystemText(body.system, promptText);
       return;
     }
     if (Array.isArray(body.system)) {
@@ -657,7 +774,7 @@ export function executeInjection(body, position, promptText) {
 
     if (typeof body.instructions === "string") {
       if (!body.instructions.includes(promptText)) {
-        body.instructions = body.instructions ? `${body.instructions}\n\n${promptText}` : promptText;
+        body.instructions = joinSystemText(body.instructions, promptText);
       }
       return;
     }
@@ -666,13 +783,15 @@ export function executeInjection(body, position, promptText) {
       return;
     }
 
-    if (body.system_instruction && Array.isArray(body.system_instruction.parts)) {
-      const already = body.system_instruction.parts.some((p) => typeof p?.text === "string" && p.text.includes(promptText));
-      if (!already) body.system_instruction.parts.push({ text: promptText });
-      return;
-    }
-    if (body.contents && !body.system_instruction) {
-      body.system_instruction = { parts: [{ text: promptText }] };
+    if (geminiTarget) {
+      const key = geminiTarget.systemInstruction ? "systemInstruction" : (geminiTarget.system_instruction ? "system_instruction" : "system_instruction");
+      const sys = geminiTarget[key];
+      if (sys && Array.isArray(sys.parts)) {
+        const already = sys.parts.some((p) => typeof p?.text === "string" && p.text.includes(promptText));
+        if (!already) sys.parts.push({ text: promptText });
+      } else {
+        geminiTarget[key] = { parts: [{ text: promptText }] };
+      }
       return;
     }
 
@@ -681,7 +800,7 @@ export function executeInjection(body, position, promptText) {
       if (idx >= 0) {
         const existing = body.messages[idx];
         if (typeof existing.content === "string") {
-          if (!existing.content.includes(promptText)) existing.content = `${existing.content}\n\n${promptText}`;
+          if (!existing.content.includes(promptText)) existing.content = joinSystemText(existing.content, promptText);
         } else if (Array.isArray(existing.content)) {
           const already = existing.content.some((p) => typeof p?.text === "string" && p.text.includes(promptText));
           if (!already) existing.content.push({ type: "text", text: promptText });
@@ -692,7 +811,7 @@ export function executeInjection(body, position, promptText) {
       return;
     }
 
-    if (body.system === undefined && !Array.isArray(body.messages) && !body.contents) {
+    if (body.system === undefined && !Array.isArray(body.messages)) {
       body.system = promptText;
       return;
     }
@@ -708,8 +827,9 @@ export function executeInjection(body, position, promptText) {
       body.instructions = promptText;
       return;
     }
-    if (body.contents) {
-      body.system_instruction = { parts: [{ text: promptText }] };
+    if (geminiTarget) {
+      const key = geminiTarget.systemInstruction ? "systemInstruction" : "system_instruction";
+      geminiTarget[key] = { parts: [{ text: promptText }] };
       return;
     }
     if (Array.isArray(body.messages)) {
@@ -728,7 +848,7 @@ export function executeInjection(body, position, promptText) {
         const m = body.messages[i];
         if (m && m.role === "user") {
           if (typeof m.content === "string") {
-            if (!m.content.includes(promptText)) m.content = `${promptText}\n\n${m.content}`;
+            if (!m.content.includes(promptText)) m.content = joinSystemText(promptText, m.content);
           } else if (Array.isArray(m.content)) {
             const already = m.content.some((p) => typeof p?.text === "string" && p.text.includes(promptText));
             if (!already) m.content.unshift({ type: "text", text: promptText });
@@ -739,9 +859,10 @@ export function executeInjection(body, position, promptText) {
       return;
     }
 
-    if (Array.isArray(body.contents)) {
-      for (let i = body.contents.length - 1; i >= 0; i--) {
-        const turn = body.contents[i];
+    const contents = Array.isArray(body.contents) ? body.contents : (Array.isArray(body.request?.contents) ? body.request.contents : null);
+    if (contents) {
+      for (let i = contents.length - 1; i >= 0; i--) {
+        const turn = contents[i];
         if (turn && (!turn.role || turn.role === "user") && Array.isArray(turn.parts)) {
           const already = turn.parts.some((p) => typeof p?.text === "string" && p.text.includes(promptText));
           if (!already) turn.parts.unshift({ text: promptText });
@@ -752,16 +873,16 @@ export function executeInjection(body, position, promptText) {
     }
 
     if (typeof body.input === "string") {
-      if (!body.input.includes(promptText)) body.input = `${promptText}\n\n${body.input}`;
+      if (!body.input.includes(promptText)) body.input = joinSystemText(promptText, body.input);
       return;
     }
 
     if (Array.isArray(body.input)) {
       for (let i = body.input.length - 1; i >= 0; i--) {
         const item = body.input[i];
-        if (item && (!item.role || item.role === "user")) {
+        if (isResponsesUserItem(item)) {
           if (typeof item.content === "string") {
-            if (!item.content.includes(promptText)) item.content = `${promptText}\n\n${item.content}`;
+            if (!item.content.includes(promptText)) item.content = joinSystemText(promptText, item.content);
           } else if (Array.isArray(item.content)) {
             const already = item.content.some((p) => typeof p?.text === "string" && p.text.includes(promptText));
             if (!already) item.content.unshift({ type: "input_text", text: promptText });
@@ -780,7 +901,7 @@ export function executeInjection(body, position, promptText) {
         const m = body.messages[i];
         if (m && m.role === "user") {
           if (typeof m.content === "string") {
-            if (!m.content.includes(promptText)) m.content = `${m.content}\n\n${promptText}`;
+            if (!m.content.includes(promptText)) m.content = joinSystemText(m.content, promptText);
           } else if (Array.isArray(m.content)) {
             const already = m.content.some((p) => typeof p?.text === "string" && p.text.includes(promptText));
             if (!already) m.content.push({ type: "text", text: promptText });
@@ -791,9 +912,10 @@ export function executeInjection(body, position, promptText) {
       return;
     }
 
-    if (Array.isArray(body.contents)) {
-      for (let i = body.contents.length - 1; i >= 0; i--) {
-        const turn = body.contents[i];
+    const contents = Array.isArray(body.contents) ? body.contents : (Array.isArray(body.request?.contents) ? body.request.contents : null);
+    if (contents) {
+      for (let i = contents.length - 1; i >= 0; i--) {
+        const turn = contents[i];
         if (turn && (!turn.role || turn.role === "user") && Array.isArray(turn.parts)) {
           const already = turn.parts.some((p) => typeof p?.text === "string" && p.text.includes(promptText));
           if (!already) turn.parts.push({ text: promptText });
@@ -804,16 +926,16 @@ export function executeInjection(body, position, promptText) {
     }
 
     if (typeof body.input === "string") {
-      if (!body.input.includes(promptText)) body.input = `${body.input}\n\n${promptText}`;
+      if (!body.input.includes(promptText)) body.input = joinSystemText(body.input, promptText);
       return;
     }
 
     if (Array.isArray(body.input)) {
       for (let i = body.input.length - 1; i >= 0; i--) {
         const item = body.input[i];
-        if (item && (!item.role || item.role === "user")) {
+        if (isResponsesUserItem(item)) {
           if (typeof item.content === "string") {
-            if (!item.content.includes(promptText)) item.content = `${item.content}\n\n${promptText}`;
+            if (!item.content.includes(promptText)) item.content = joinSystemText(item.content, promptText);
           } else if (Array.isArray(item.content)) {
             const already = item.content.some((p) => typeof p?.text === "string" && p.text.includes(promptText));
             if (!already) item.content.push({ type: "input_text", text: promptText });

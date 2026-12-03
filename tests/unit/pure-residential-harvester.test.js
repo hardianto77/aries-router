@@ -1,22 +1,32 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  SEVEN_DAY_TTL_MS,
   classifyAsnStrict,
+  classifySourceKind,
+  computeSevenDayLifecycle,
   isHarvestManagedPool,
+  isProxyInCooldown,
   isPublicIPv4,
+  loadCooldownMap,
   normalizeCandidateLine,
+  recordCooldownProxies,
   subnet24,
   buildFairProviderAssignments,
+  getMaxFailureStrikes,
+  probeProxyDeep,
+  applyProbeResultToPool,
 } from "../../src/lib/network/pureResidentialHarvester.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(__dirname, "../..");
 
 describe("pureResidentialHarvester: strict pure-residential validation", () => {
-  it("blocks datacenter, hosting, VPN, Tor, and education ASNs fail-closed", () => {
+  it("blocks datacenter, hosting, VPN, Tor, reverse-DC, and education ASNs fail-closed", () => {
     assert.equal(classifyAsnStrict(null).ok, false);
     assert.equal(classifyAsnStrict({}).ok, false);
     assert.equal(classifyAsnStrict({ isp: "Hetzner Online GmbH", hosting: true }).ok, false);
@@ -26,6 +36,8 @@ describe("pureResidentialHarvester: strict pure-residential validation", () => {
     assert.equal(classifyAsnStrict({ isp: "Universitas Indonesia", domain: "ui.ac.id" }).ok, false);
     assert.equal(classifyAsnStrict({ isp: "DigitalOcean LLC", hosting: false }).ok, false);
     assert.equal(classifyAsnStrict({ isp: "PT Atharva Telematika Persada", hosting: false }).ok, false);
+    assert.equal(classifyAsnStrict({ isp: "PT Telekomunikasi Indonesia", reverse: "vps-102.node.id" }).ok, false);
+    assert.equal(classifyAsnStrict({ isp: "Some ISP", reverse: "ec2-1-2-3-4.compute.amazonaws.com" }).ok, false);
   });
 
   it("blocks proxy-flagged IPs when strictNoProxyFlag is enabled", () => {
@@ -60,7 +72,33 @@ describe("pureResidentialHarvester: strict pure-residential validation", () => {
     assert.equal(subnet24("180.244.12.34"), "180.244.12");
   });
 
-  it("identifies harvested pools cleanly and confirms legacy Proxy Manager routes are removed", () => {
+  it("tracks 7-Day lifecycle, source kind, and 429/timeout cooldown store", () => {
+    const t0 = Date.UTC(2026, 10, 20, 0, 0, 0);
+    const lcFresh = computeSevenDayLifecycle({ firstVerifiedAt: new Date(t0).toISOString() }, t0 + 2 * 86400000);
+    assert.equal(lcFresh.expired, false);
+    assert.equal(lcFresh.remainingDays, 5);
+    assert.equal(lcFresh.ageHours, 48);
+
+    const lcExpired = computeSevenDayLifecycle({ firstVerifiedAt: new Date(t0).toISOString() }, t0 + SEVEN_DAY_TTL_MS + 1000);
+    assert.equal(lcExpired.expired, true);
+    assert.equal(lcExpired.remainingDays, 0);
+
+    assert.equal(classifySourceKind("socks5://user:pass@1.2.3.4:42000"), "credentialed_isp");
+    assert.equal(classifySourceKind("http://1.2.3.4:8080", { fromCustomFeed: true }), "custom_feed");
+    assert.equal(classifySourceKind("http://1.2.3.4:8080"), "public_feed");
+
+    const tmpFile = path.join(os.tmpdir(), `harv-cd-${process.pid}.json`);
+    try {
+      recordCooldownProxies([{ url: "http://1.2.3.4:8080", reason: "HTTP 429" }], 60000, tmpFile);
+      const map = loadCooldownMap(Date.now(), tmpFile);
+      assert.equal(isProxyInCooldown("http://1.2.3.4:8080", map), true);
+      assert.equal(isProxyInCooldown("http://9.9.9.9:8080", map), false);
+    } finally {
+      try { fs.unlinkSync(tmpFile); } catch {}
+    }
+  });
+
+  it("identifies harvested pools cleanly and verifies 7-Day runner + scheduler integration", () => {
     assert.equal(isHarvestManagedPool({ name: "Resi-1.2.3.4 (ID)" }), true);
     assert.equal(isHarvestManagedPool({ name: "seren-1_2_3_4_8080-[ID]" }), true);
     assert.equal(isHarvestManagedPool({ name: "Proxy-cron-0001" }), true);
@@ -77,13 +115,19 @@ describe("pureResidentialHarvester: strict pure-residential validation", () => {
     assert.equal(repoSrc.includes("...data,"), true);
     const prhSrc = fs.readFileSync(path.join(root, "src/lib/network/pureResidentialHarvester.js"), "utf8");
     assert.equal(prhSrc.includes("new Socks5ProxyAgent(proxyUrl"), true);
-    assert.equal(prhSrc.includes("connectTimeout"), true);
-    const routeSrc = fs.readFileSync(path.join(root, "src/app/api/harvester/route.js"), "utf8");
-    assert.equal(routeSrc.includes("harvestRunId"), true);
-    assert.equal(routeSrc.includes("excludeUrls: previousUrls"), true);
+    assert.equal(prhSrc.includes("probeProxyMultiPass"), true);
+    assert.equal(prhSrc.includes("sec_checked"), true);
+    assert.equal(prhSrc.includes("fast_verified_pool.txt"), false);
+    const runnerSrc = fs.readFileSync(path.join(root, "src/lib/network/harvesterRunner.js"), "utf8");
+    assert.equal(runnerSrc.includes("harvestRunId"), true);
+    assert.equal(runnerSrc.includes("excludeUrls: previousUrls"), true);
+    assert.equal(runnerSrc.includes("unhealthyManaged"), true);
+    assert.equal(runnerSrc.includes("probeProxyMultiPass(proxyUrl, 2)"), true);
+    const initSrc = fs.readFileSync(path.join(root, "src/shared/services/initializeApp.js"), "utf8");
+    assert.equal(initSrc.includes("resumeHarvesterScheduler"), true);
   });
 
-  it("distributes verified proxies fairly across providers with zero group pools", () => {
+  it("distributes verified proxies fairly across providers while protecting hedged gateway bindings", () => {
     const proxies = [
       { proxyUrl: "socks5://1.1.1.1:1080", isActive: true, isResidential: true, ipType: "residential", proxyFlagged: false, latencyMs: 140 },
       { proxyUrl: "http://2.2.2.2:8080", isActive: true, isResidential: true, ipType: "residential", proxyFlagged: false, latencyMs: 250 },
@@ -97,6 +141,7 @@ describe("pureResidentialHarvester: strict pure-residential validation", () => {
       { id: "c4", provider: "gemini-jio-farm", isActive: true },
       { id: "c5", provider: "gemini-jio-farm", isActive: true },
       { id: "g1", provider: "glm", isActive: true },
+      { id: "fp1", provider: "freepi", isActive: true, providerSpecificData: { connectionProxyUrl: "http://127.0.0.1:20188" } },
       { id: "loc", provider: "local-device", isActive: true },
       { id: "loc2", provider: "openai-compatible-chat-openhop", isActive: true },
     ];
@@ -108,6 +153,7 @@ describe("pureResidentialHarvester: strict pure-residential validation", () => {
     assert.equal(plan.providerStats["gemini-jio-farm"].distinctProxies, 3);
     assert.equal(plan.updates.some((u) => u.proxyUrl.includes("9.9.9.9")), false);
     assert.equal(plan.updates.some((u) => u.provider === "glm"), true);
+    assert.equal(plan.updates.some((u) => u.provider === "freepi"), false);
     assert.equal(plan.updates.some((u) => u.provider === "local-device"), false);
     assert.equal(plan.updates.some((u) => u.provider === "openai-compatible-chat-openhop"), false);
     const ptSrc = fs.readFileSync(path.join(root, "src/lib/network/proxyTest.js"), "utf8");
@@ -131,8 +177,9 @@ describe("pureResidentialHarvester: strict pure-residential validation", () => {
     assert.equal(ppApi.includes("connection?.isActive === false"), true);
     assert.equal(ppIdApi.includes('"socks5"'), true);
     assert.equal(ppHarvApi.includes("distributeHarvestedFairlyToProviders"), true);
+    assert.equal(ppHarvApi.includes("probeProxyMultiPass"), true);
     assert.equal(harvApi.includes("totalPoolsCount"), true);
-    assert.equal(harvApi.includes("unhealthyManaged"), true);
+    assert.equal(harvApi.includes("executeHarvestCycle"), true);
     assert.equal(ppUi.includes("/api/harvester"), true);
     assert.equal(ppUi.includes("handleStartHarvest"), true);
     assert.equal(ppUi.includes("Pure-Resi"), true);
@@ -154,5 +201,100 @@ describe("pureResidentialHarvester: strict pure-residential validation", () => {
       ]
     );
     assert.equal(slowFiltered.updates.some((u) => u.proxyUrl.includes("9.9.9.9")), false);
+  });
+
+  it("preserves 7-Day lifecycle across transient probe failures and supports deep Probe validation", async () => {
+    const firstIso = "2026-11-25T00:00:00.000Z";
+    const expIso = "2026-12-02T00:00:00.000Z";
+    const credPool = {
+      id: "pool-cred-1",
+      name: "Resi-1.2.3.4 (ID)",
+      proxyUrl: "socks5://user:pass@1.2.3.4:62000",
+      sourceKind: "credentialed_isp",
+      isActive: true,
+      testStatus: "active",
+      isResidential: true,
+      consecutiveOk: 4,
+      consecutiveFailures: 0,
+      totalFailures: 0,
+      firstVerifiedAt: firstIso,
+      expiresAt: expIso,
+      isp: "Telkom Indonesia",
+      asn: "AS7713",
+    };
+    const pubPool = {
+      ...credPool,
+      id: "pool-pub-1",
+      proxyUrl: "http://5.6.7.8:8080",
+      sourceKind: "public_feed",
+    };
+
+    assert.equal(getMaxFailureStrikes(credPool), 3);
+    assert.equal(getMaxFailureStrikes(pubPool), 2);
+
+    const updates = [];
+    const mockUpdate = async (id, data) => { updates.push({ id, ...data }); };
+
+    // Strike 1 on credentialed_isp -> degraded (NOT deleted, 7-day timestamps preserved)
+    const afterFail1 = await applyProbeResultToPool({
+      pool: credPool,
+      probeResult: { ok: false, verdict: "tls_failed", reason: "High jitter 1700ms", testedAt: "2026-11-28T01:00:00.000Z" },
+      updateProxyPool: mockUpdate,
+    });
+    assert.equal(afterFail1.testStatus, "degraded");
+    assert.equal(afterFail1.isActive, false);
+    assert.equal(afterFail1.consecutiveFailures, 1);
+    assert.equal(afterFail1.firstVerifiedAt, firstIso);
+    assert.equal(afterFail1.expiresAt, expIso);
+
+    // Next probe passes -> heals back to active with consecutiveFailures reset & 7-day window intact
+    const afterHeal = await applyProbeResultToPool({
+      pool: afterFail1,
+      probeResult: {
+        ok: true,
+        verdict: "valid_residential",
+        ingressIp: "1.2.3.4",
+        egressIp: "1.2.3.4",
+        latencyMs: 210,
+        jitterMs: 35,
+        countryCode: "ID",
+        isp: "Telkom Indonesia",
+        as: "AS7713",
+        networkClass: "residential",
+        proxyFlagged: false,
+        testedAt: "2026-11-28T01:05:00.000Z",
+      },
+      updateProxyPool: mockUpdate,
+    });
+    assert.equal(afterHeal.testStatus, "active");
+    assert.equal(afterHeal.isActive, true);
+    assert.equal(afterHeal.consecutiveFailures, 0);
+    assert.equal(afterHeal.consecutiveOk, 5);
+    assert.equal(afterHeal.lastError, null);
+    assert.equal(afterHeal.firstVerifiedAt, firstIso);
+    assert.equal(afterHeal.expiresAt, expIso);
+
+    // Invalid / private / VPS URLs fail closed cleanly in probeProxyDeep
+    const badPrivate = await probeProxyDeep("http://127.0.0.1:8080");
+    assert.equal(badPrivate.ok, false);
+    assert.equal(badPrivate.verdict, "invalid_url");
+    const badVps = await probeProxyDeep("http://43.163.99.76:8080");
+    assert.equal(badVps.ok, false);
+    assert.equal(badVps.verdict, "invalid_url");
+
+    // Verify Probe API + UI + proxyFetch HTTPS guard wiring
+    const harvApi = fs.readFileSync(path.join(root, "src/app/api/harvester/route.js"), "utf8");
+    assert.equal(harvApi.includes("probeProxyDeep"), true);
+    assert.equal(harvApi.includes("probeHarvestedPools"), true);
+    assert.equal(harvApi.includes('action === "probe"'), true);
+    assert.equal(harvApi.includes('action === "probe-all"'), true);
+
+    const harvUi = fs.readFileSync(path.join(root, "src/app/(dashboard)/dashboard/auto-harvester/page.js"), "utf8");
+    assert.equal(harvUi.includes("Probe All"), true);
+    assert.equal(harvUi.includes("Probe Proxy"), true);
+    assert.equal(harvUi.includes("probeOnePool"), true);
+
+    const pfSrc = fs.readFileSync(path.join(root, "open-sse/utils/proxyFetch.js"), "utf8");
+    assert.equal(pfSrc.includes('!targetUrl.startsWith("https://") && (res.status === 524 || res.status === 502 || res.status === 504)'), true);
   });
 });

@@ -3,7 +3,7 @@ import { getProviderConnectionById, updateProviderConnection, getProviderNodeByI
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
 import { readFile as _readFile } from "node:fs/promises";
 import { getProxyPools } from "@/models";
-import { isHarvestManagedPool } from "@/lib/network/pureResidentialHarvester.js";
+import { isHarvestManagedPool } from "@/lib/network/harvestCore.js";
 import { testProxyUrl } from "@/lib/network/proxyTest";
 import { isOpenAICompatibleProvider, isAnthropicCompatibleProvider } from "@/shared/constants/providers";
 import { getDefaultModel } from "open-sse/config/providerModels.js";
@@ -49,7 +49,7 @@ async function probeFreePi(connection, effectiveProxy = null) {
         headers: {
           Authorization: `Bearer ${token}`,
           "Content-Type": "application/json",
-          "x-client-version": "0.6.28",
+          "x-client-version": process.env.FREEPI_CLI_VERSION || "0.6.28",
           "x-session-id": crypto.randomUUID(),
         },
         body: JSON.stringify({
@@ -144,7 +144,7 @@ const OAUTH_TEST_CONFIG = {
       }
       const { probeAwsQuickEntitlementsResponse } = await import("open-sse/services/usage/aws-quick.js");
       const probe = (token) => probeAwsQuickEntitlementsResponse(token, psd, effectiveProxy, {
-        signal: AbortSignal.timeout(15000),
+        signal: AbortSignal.timeout(45000),
       });
       let res = await probe(connection.accessToken).catch(() => null);
       let refreshed = false;
@@ -227,6 +227,79 @@ const OAUTH_TEST_CONFIG = {
       "User-Agent": "kimchi/0.1.40",
     },
     refreshable: false,
+  },
+  jetbrains: {
+    checkExpiry: false,
+    refreshable: true,
+    customTest: async (connection, effectiveProxy) => {
+      try {
+        const probeChat = async (jwtToken) => {
+          return fetchWithConnectionProxy(
+            "https://api.jetbrains.ai/user/v5/llm/openai/v1/chat/completions",
+            {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                "Grazie-Agent": JSON.stringify({ name: "Pulse", version: "1" }),
+                "X-Forced-License-Free": "2",
+                "X-Accept-EAP-License": "false",
+                "X-Accept-Release-License": "false",
+                "Grazie-Authenticate-JWT": jwtToken,
+              },
+              body: JSON.stringify({
+                model: "gpt-6-luna",
+                messages: [{ role: "user", content: "ping" }],
+                max_completion_tokens: 1,
+                stream: false,
+              }),
+              signal: AbortSignal.timeout(45000),
+            },
+            effectiveProxy,
+          );
+        };
+
+        const token = connection.providerSpecificData?.grazieJwt || connection.accessToken;
+        if (!token) return { valid: false, error: "Missing JetBrains Grazie JWT token", refreshed: false };
+
+        let testRes = await probeChat(token);
+
+        if (testRes && (testRes.ok || testRes.status === 200 || testRes.status === 400 || testRes.status === 429)) {
+          return { valid: true, error: null, refreshed: false, newTokens: null };
+        }
+
+        if (testRes && (testRes.status === 401 || testRes.status === 403) && connection.refreshToken) {
+          const { refreshJetBrainsToken } = await import("open-sse/services/tokenRefresh/providers.js");
+          const refreshed = await refreshJetBrainsToken(connection.refreshToken, connection, console);
+          if (refreshed?.accessToken && !refreshed.error) {
+            const nextJwt = refreshed.providerSpecificData?.grazieJwt || refreshed.accessToken;
+            const retryRes = await probeChat(nextJwt).catch(() => null);
+            if (retryRes && (retryRes.ok || retryRes.status === 200 || retryRes.status === 400 || retryRes.status === 429)) {
+              return {
+                valid: true,
+                error: null,
+                refreshed: true,
+                newTokens: {
+                  accessToken: refreshed.accessToken,
+                  refreshToken: refreshed.refreshToken,
+                  idToken: refreshed.idToken,
+                  expiresIn: refreshed.expiresIn,
+                  providerSpecificData: {
+                    ...(connection.providerSpecificData || {}),
+                    ...(refreshed.providerSpecificData || {}),
+                  },
+                },
+              };
+            }
+          }
+          return { valid: false, error: "JetBrains token expired or revoked — please reconnect", refreshed: false };
+        }
+
+        const errText = testRes ? await testRes.text().catch(() => "") : "";
+        return { valid: false, error: `JetBrains HTTP ${testRes?.status}: ${errText}`.slice(0, 150), refreshed: false };
+      } catch (err) {
+        return { valid: false, error: err?.message || "JetBrains connection test error", refreshed: false };
+      }
+    },
   },
   // Grok CLI / Grok Build — probe /v1/user (no inference quota). Headers mirror official CLI.
   "grok-cli": {
@@ -357,7 +430,7 @@ const OAUTH_TEST_CONFIG = {
             probe.url,
             {
               ...probe.options,
-              signal: AbortSignal.timeout(10000),
+              signal: AbortSignal.timeout(45000),
             },
             effectiveProxy
           );
@@ -381,7 +454,7 @@ const OAUTH_TEST_CONFIG = {
                 retryProbe.url,
                 {
                   ...retryProbe.options,
-                  signal: AbortSignal.timeout(10000),
+                  signal: AbortSignal.timeout(45000),
                 },
                 effectiveProxy
               );
@@ -756,7 +829,7 @@ async function fetchWithConnectionProxy(url, options = {}, effectiveProxy = null
   // Add a 15-second timeout to prevent connection testing from hanging indefinitely
   // and exhausting the browser/Node.js connection pools.
   if (!options.signal) {
-    options.signal = AbortSignal.timeout(15000);
+    options.signal = AbortSignal.timeout(45000);
   }
 
   // Vercel relay: forward via relay URL
@@ -886,7 +959,7 @@ async function testApiKeyConnection(connection, effectiveProxy = null) {
         const probe = createNousApiKeyProbe(connection.apiKey);
         const res = await fetchWithConnectionProxy(probe.url, {
           ...probe.options,
-          signal: AbortSignal.timeout(8000),
+          signal: AbortSignal.timeout(45000),
         }, effectiveProxy);
         const valid = isNousApiKeyAccepted(res.status);
         return {
@@ -1226,7 +1299,7 @@ case "llm7": {
             Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
             "Accept-Language": "en-US,en;q=0.9",
           },
-          signal: AbortSignal.timeout(10000),
+          signal: AbortSignal.timeout(45000),
         }, effectiveProxy).catch(() => null);
 
         if (res && res.ok) {
@@ -1274,7 +1347,7 @@ case "llm7": {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36",
             Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
           },
-          signal: AbortSignal.timeout(10000),
+          signal: AbortSignal.timeout(45000),
         }, effectiveProxy).catch(() => null);
 
         return { valid: res && res.ok, error: res && res.ok ? null : "Grok cookie invalid or connection blocked" };
@@ -1290,7 +1363,7 @@ case "llm7": {
             Accept: "application/json",
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36",
           },
-          signal: AbortSignal.timeout(10000),
+          signal: AbortSignal.timeout(45000),
         }, effectiveProxy).catch(() => null);
 
         if (res && res.ok) {

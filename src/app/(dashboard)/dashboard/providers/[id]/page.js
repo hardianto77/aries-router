@@ -1692,7 +1692,9 @@ export default function ProviderDetailPage() {
 
         {displayModels.map((model) => {
           const suggested = suggestedModels.find((s) => s.id === model.id);
-          const effectiveIsFree = suggested?.isFree !== undefined ? suggested.isFree : model.isFree;
+          const effectiveIsFree = suggested?.isFree !== undefined
+            ? suggested.isFree
+            : (!suggestedModelsError && suggestedModels.length > 0 ? false : model.isFree);
           const fullModel = `${providerStorageAlias}/${model.id}`;
           const oldFormatModel = `${providerId}/${model.id}`;
           const existingAlias = Object.entries(modelAliases).find(
@@ -2246,27 +2248,29 @@ export default function ProviderDetailPage() {
                   )}
                 </>
               )}
-              {/* Round Robin toggle */}
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="text-xs text-text-muted font-medium">Round Robin</span>
-                <Toggle
-                  checked={providerStrategy === "round-robin"}
-                  onChange={handleRoundRobinToggle}
-                />
-                {providerStrategy === "round-robin" && (
-                  <div className="flex items-center gap-1.5">
-                    <span className="text-xs text-text-muted">Sticky:</span>
-                    <input
-                      type="number"
-                      min={1}
-                      value={providerStickyLimit}
-                      onChange={(e) => handleStickyLimitChange(e.target.value)}
-                      placeholder="1"
-                      className="w-14 px-2 py-1 text-xs border border-border rounded-md bg-background focus:outline-none focus:border-primary"
-                    />
-                  </div>
-                )}
-              </div>
+              {/* Round Robin toggle (hidden for FreePI because conversations are account-pinned) */}
+              {providerId !== "freepi" && (
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-xs text-text-muted font-medium">Round Robin</span>
+                  <Toggle
+                    checked={providerStrategy === "round-robin"}
+                    onChange={handleRoundRobinToggle}
+                  />
+                  {providerStrategy === "round-robin" && (
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-xs text-text-muted">Sticky:</span>
+                      <input
+                        type="number"
+                        min={1}
+                        value={providerStickyLimit}
+                        onChange={(e) => handleStickyLimitChange(e.target.value)}
+                        placeholder="1"
+                        className="w-14 px-2 py-1 text-xs border border-border rounded-md bg-background focus:outline-none focus:border-primary"
+                      />
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           </div>
 

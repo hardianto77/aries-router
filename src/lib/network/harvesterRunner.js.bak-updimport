@@ -1,0 +1,275 @@
+import fs from "node:fs";
+import path from "node:path";
+import net from "node:net";
+import {
+  createProxyPool,
+  deleteProxyPools,
+  getProviderConnections,
+  getProxyPools,
+  updateProviderConnection,
+  updateProxyPool,
+} from "@/models";
+import {
+  HARVEST_FEEDS,
+  classifyAsnStrict,
+  distributeHarvestedFairlyToProviders,
+  isProxyInCooldown,
+  loadCooldownMap,
+  lookupAsnBatch,
+  pruneAndVerifyHarvestedPools,
+} from "@/lib/network/pureResidentialHarvester.js";
+import { DATA_DIR } from "@/lib/dataDir";
+
+const CONFIG_PATH = path.join(DATA_DIR, "harvester_config.json");
+
+function readConfig() {
+  try {
+    if (!fs.existsSync(CONFIG_PATH)) return null;
+    return JSON.parse(fs.readFileSync(CONFIG_PATH, "utf8"));
+  } catch { return null; }
+}
+
+export function saveHarvesterConfig(state) {
+  const payload = {
+    running: Boolean(state.running && Number(state.loopIntervalMinutes) > 0),
+    loopIntervalMinutes: Number(state.loopIntervalMinutes) || 0,
+    targetCount: Number(state.targetCount) || 60,
+    maxCandidates: Number(state.maxCandidates) || 60000,
+    strictNoProxyFlag: state.strictNoProxyFlag !== false,
+    customFeeds: Array.isArray(state.customFeeds) ? state.customFeeds : [],
+    updatedAt: new Date().toISOString(),
+  };
+  try {
+    const tmp = CONFIG_PATH + ".tmp";
+    fs.writeFileSync(tmp, JSON.stringify(payload, null, 2), "utf8");
+    fs.renameSync(tmp, CONFIG_PATH);
+  } catch {}
+}
+
+const globalScope = globalThis;
+if (!globalScope._ariesHarvesterState) {
+  const saved = readConfig();
+  globalScope._ariesHarvesterState = {
+    running: Boolean(saved?.running && Number(saved?.loopIntervalMinutes) > 0),
+    _inCycle: false,
+    loopIntervalMinutes: Number(saved?.loopIntervalMinutes) || 0,
+    targetCount: Number(saved?.targetCount) || 60,
+    maxCandidates: Number(saved?.maxCandidates) || 60000,
+    strictNoProxyFlag: saved?.strictNoProxyFlag !== false,
+    customFeeds: Array.isArray(saved?.customFeeds) ? saved.customFeeds : [],
+    timer: null,
+    lastRunAt: null,
+    lastAdded: 0,
+    lastTested: 0,
+    lastDeadOrRateLimited: 0,
+    lastDatacenterBlocked: 0,
+    lastPruned: 0,
+    lastMessage: "Idle",
+    history: [],
+  };
+}
+const state = globalScope._ariesHarvesterState;
+
+function tcpPrecheck(hostPort, timeoutMs = 800) {
+  return new Promise((resolve) => {
+    const [host, portStr] = hostPort.split(":");
+    const port = Number(portStr);
+    if (!host || !port) return resolve(false);
+    const socket = new net.Socket();
+    let settled = false;
+    const timer = setTimeout(() => { if (!settled) { settled = true; socket.destroy(); resolve(false); } }, timeoutMs);
+    socket.once("connect", () => { if (!settled) { settled = true; clearTimeout(timer); socket.destroy(); resolve(true); } });
+    socket.once("timeout", () => { if (!settled) { settled = true; socket.destroy(); resolve(false); } });
+    socket.once("error", () => { if (!settled) { settled = true; socket.destroy(); resolve(false); } });
+    try { socket.connect(port, host); } catch { if (!settled) { settled = true; socket.destroy(); resolve(false); } }
+  });
+}
+
+async function probeProxy(hostPort, timeoutMs = 2500) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const { ProxyAgent, fetch: undiciFetch } = await import("undici");
+    const dispatcher = new ProxyAgent({ uri: `http://${hostPort}`, connect: { timeout: timeoutMs } });
+    const startedAt = Date.now();
+    const res = await undiciFetch("https://1.1.1.1/cdn-cgi/trace", {
+      dispatcher,
+      signal: controller.signal,
+      headers: { "User-Agent": "Mozilla/5.0" },
+    });
+    clearTimeout(timer);
+    if (!res.ok) return { ok: false };
+    const text = await res.text();
+    const fields = {};
+    for (const line of text.split("\n")) { const i = line.indexOf("="); if (i > 0) fields[line.slice(0, i)] = line.slice(i + 1); }
+    if (!fields.ip) return { ok: false };
+    return { ok: true, egressIp: fields.ip, loc: fields.loc || null, elapsedMs: Date.now() - startedAt };
+  } catch { clearTimeout(timer); return { ok: false }; }
+}
+
+async function runWithPool(items, concurrency, fn, shouldStop) {
+  let index = 0;
+  async function worker() {
+    while (index < items.length) {
+      if (shouldStop && shouldStop()) break;
+      const idx = index++;
+      await fn(items[idx], idx);
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, () => worker()));
+}
+
+async function fetchCandidates(maxScan, customFeeds) {
+  const numericMax = Math.max(50, Number(maxScan) || 1000);
+  const cooldownMap = loadCooldownMap();
+  const seen = new Set();
+  const out = [];
+  const activeFeeds = [
+    ...HARVEST_FEEDS.map((f) => (typeof f === "string" ? f : f.url)),
+    ...(Array.isArray(customFeeds) ? customFeeds : []).filter((u) => String(u).startsWith("http")),
+  ];
+  await Promise.allSettled(activeFeeds.map(async (url) => {
+    try {
+      const res = await fetch(url, { headers: { "User-Agent": "Mozilla/5.0" }, signal: AbortSignal.timeout(4500) });
+      if (!res.ok) return;
+      const text = await res.text();
+      for (const line of text.split("\n")) {
+        let clean = line.trim();
+        if (!clean || clean.startsWith("#")) continue;
+        clean = clean.replace(/^(?:https?|socks[45]):\/\//i, "").trim();
+        if (!/^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}:\d{2,5}$/.test(clean)) continue;
+        const norm = `http://${clean}`.toLowerCase();
+        if (seen.has(norm) || isProxyInCooldown(norm, cooldownMap)) continue;
+        seen.add(norm);
+        out.push(clean);
+        if (out.length >= numericMax) return;
+      }
+    } catch {}
+  }));
+  return out.sort(() => Math.random() - 0.5);
+}
+
+export async function executeHarvestCycle(target = 15, maxScan = 15000, customFeeds = [], strictNoProxyFlag = true) {
+  if (state._inCycle) return;
+  state._inCycle = true;
+  state.running = true;
+  state.lastRunAt = new Date().toISOString();
+  state.lastMessage = "Fetching fresh proxy candidate feeds...";
+  try {
+    const existingPools = await getProxyPools();
+    const existingUrls = new Set(existingPools.map((p) => String(p.proxyUrl || "").toLowerCase().trim()));
+    const existingEgress = new Set(existingPools.map((p) => String(p.egressIp || "").toLowerCase().trim()).filter(Boolean));
+    const alive = existingPools.filter((p) => p.isActive !== false && p.testStatus !== "error").length;
+    const needed = Math.max(0, Number(target) - alive);
+    state.targetCount = Number(target);
+    state.lastTested = 0; state.lastAdded = 0; state.lastDeadOrRateLimited = 0; state.lastDatacenterBlocked = 0;
+    if (needed === 0) {
+      state.lastMessage = `Target met: ${alive}/${target} live. Nothing to add.`;
+      return;
+    }
+    const candidates = await fetchCandidates(maxScan, customFeeds);
+    state.lastMessage = `Scanning ${candidates.length} candidates for +${needed} (pool ${alive}/${target})...`;
+    let addedCount = 0, testedCount = 0, deadCount = 0, dcCount = 0;
+    await runWithPool(candidates, 60, async (hostPort) => {
+      if (addedCount >= needed) return;
+      if (!state.running && state.loopIntervalMinutes === 0) return;
+      testedCount++;
+      if (!(await tcpPrecheck(hostPort))) { deadCount++; state.lastDeadOrRateLimited = deadCount; return; }
+      const result = await probeProxy(hostPort);
+      if (!result?.ok) { deadCount++; state.lastDeadOrRateLimited = deadCount; return; }
+      const egressIp = result.egressIp ? String(result.egressIp).toLowerCase().trim() : null;
+      if (!egressIp || existingEgress.has(egressIp)) return;
+      // Residential gate: classify egress ASN strictly before admitting into the 7-Day pool
+      const asnMap = await lookupAsnBatch([egressIp]);
+      const verdict = classifyAsnStrict(asnMap[egressIp], { strictNoProxyFlag: strictNoProxyFlag !== false });
+      if (!verdict.ok) { dcCount++; state.lastDatacenterBlocked = dcCount; return; }
+      existingEgress.add(egressIp);
+      const locSuffix = result.loc ? `-[${result.loc}]` : "";
+      try {
+        await createProxyPool({
+          name: `7d-${hostPort.replace(":", "_")}${locSuffix}`,
+          proxyUrl: `http://${hostPort}`,
+          type: "http",
+          isActive: true,
+          strictProxy: false,
+          noProxy: "",
+          egressIp,
+          loc: result.loc || null,
+          testStatus: "working",
+          lastTestedAt: new Date().toISOString(),
+          isResidential: true,
+          ipType: "residential",
+          networkClass: "residential",
+        });
+        addedCount++;
+        state.lastAdded = addedCount;
+        state.lastMessage = `Scanning: ${testedCount} tested (${addedCount}/${needed} added, DC-blocked ${dcCount}) · pool ${alive + addedCount}/${target}`;
+      } catch {}
+    }, () => addedCount >= needed || (!state.running && state.loopIntervalMinutes === 0));
+    state.lastTested = testedCount;
+    state.lastMessage = `Finished: +${addedCount} residential live (tested ${testedCount}, dead ${deadCount}, DC-blocked ${dcCount}) · pool ${alive + addedCount}/${target}`;
+    state.history = [{ at: new Date().toISOString(), added: addedCount, tested: testedCount }, ...(state.history || [])].slice(0, 10);
+    saveHarvesterConfig(state);
+  } catch (err) {
+    state.lastMessage = `Cycle failed: ${err?.message || err}`;
+  } finally {
+    state._inCycle = false;
+    if (state.loopIntervalMinutes === 0) state.running = false;
+  }
+}
+
+export function scheduleNextLoop() {
+  if (state.timer) { clearInterval(state.timer); state.timer = null; }
+  if (state.running && state.loopIntervalMinutes > 0) {
+    state.timer = setInterval(() => {
+      if (state.running) executeHarvestCycle(state.targetCount, state.maxCandidates, state.customFeeds, state.strictNoProxyFlag);
+    }, state.loopIntervalMinutes * 60 * 1000);
+    if (state.timer.unref) state.timer.unref();
+  }
+}
+
+export function resumeHarvesterScheduler() {
+  const st = getHarvesterState();
+  if (st.running && st.loopIntervalMinutes > 0) scheduleNextLoop();
+}
+
+export async function runPruneCycle(strictNoProxyFlag = true) {
+  if (state._inCycle) return { started: false, error: "Harvest/prune cycle already in progress" };
+  state._inCycle = true;
+  state.running = true;
+  state.lastMessage = "Re-verifying pools and pruning dead/DC/expired proxies...";
+  try {
+    const stats = await pruneAndVerifyHarvestedPools({
+      getProxyPools,
+      updateProxyPool,
+      deleteProxyPools,
+      getProviderConnections,
+      strictNoProxyFlag: Boolean(strictNoProxyFlag),
+    });
+    state.lastPruned = stats.deleted;
+    state.lastDatacenterBlocked = stats.datacenterBlocked;
+    state.lastDeadOrRateLimited = stats.deadOrRateLimited;
+    const distStats = await distributeHarvestedFairlyToProviders({
+      getProxyPools,
+      getProviderConnections,
+      updateProviderConnection,
+    }).catch(() => null);
+    state.lastMessage = `Pruned ${stats.deleted} · kept ${stats.kept} verified${distStats ? ` · ${distStats.totalExternalConnections} conns distributed` : ""}.`;
+  } catch (err) {
+    state.lastMessage = `Prune error: ${err?.message || err}`;
+  } finally {
+    state._inCycle = false;
+    if (state.loopIntervalMinutes === 0) state.running = false;
+  }
+  return { started: true, message: state.lastMessage };
+}
+
+export function getCooldownSummary() {
+  return Object.keys(loadCooldownMap()).length;
+}
+export function getHarvesterState() {
+  return {
+    ...state,
+    _inCycle: undefined,
+  };
+}

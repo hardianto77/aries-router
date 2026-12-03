@@ -51,9 +51,9 @@ RESI_GW_URL = "http://127.0.0.1:20188"
 RESI_GW_RELOAD = "http://127.0.0.1:20189/reload"
 VPS_PUBLIC_IP = os.environ.get("VPS_PUBLIC_IP", "43.163.99.76")
 
-PRIMARY_LATENCY_MS = 900.0
-FALLBACK_LATENCY_MS = 1250.0
-MAX_JITTER_MS = 750.0
+PRIMARY_LATENCY_MS = 1200.0
+FALLBACK_LATENCY_MS = 2200.0
+MAX_JITTER_MS = 1400.0
 SCREEN_TIMEOUT = 2.5
 PROBE_TIMEOUT = 3.0
 FEED_CACHE_TTL_SEC = 600
@@ -64,6 +64,7 @@ IPV4_RE = re.compile(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b")
 TLS_CTX = ssl.create_default_context()
 
 LOCAL_PROVIDERS = {"local-device", "searxng", "edge-tts", "google-tts", "devin-cli", "opencode", "openai-compatible-chat-openhop", "openai-compatible-chat-kilo"}
+HEDGED_GATEWAY_PROVIDERS = {"openai-compatible-chat-9740f686-c63d-4c73-9802-d7653278f09c"}  # freepi handled by freepi_auto_parallel.py
 
 SOURCE_FILES = [
     "/home/ubuntu/live_floppy_fresh.txt",
@@ -608,7 +609,7 @@ def probe_candidate(url: str):
     if not lats or len(lats) < 2:
         return None
     ip2, lat4 = single_https_probe(url)
-    if not ip2 or lat4 is None:
+    if not ip2 or lat4 is None or ip2 != ip1:
         return None
     all_lats = [lat1, lats[0], lats[1], lat4]
     avg_lat = round(sum(all_lats) / len(all_lats), 1)
@@ -735,25 +736,31 @@ def sync_db_direct_only(verified_urls) -> dict:
         try:
             _con = sqlite3.connect(DB_PATH, timeout=10)
             _db_candidates = []
-            for (_pid, _raw) in _con.execute("SELECT id, data FROM proxyPools WHERE isActive=1").fetchall():
+            _db_rows_map = {}
+            for (_pid, _act, _raw) in _con.execute("SELECT id, isActive, data FROM proxyPools").fetchall():
                 _d = json.loads(_raw) if _raw else {}
                 _u = str(_d.get("proxyUrl") or "").strip()
                 _lat = _d.get("latencyMs")
+                _ts = _d.get("testStatus") or ""
                 if (
                     _u
                     and _u not in verified_list
                     and _d.get("isResidential") is True
                     and _d.get("ipType") != "datacenter"
                     and _d.get("proxyFlagged") is not True
+                    and (_act == 1 or _ts == "degraded")
                     and (_lat is None or float(_lat) <= FALLBACK_LATENCY_MS)
                     and not is_forbidden(_u)
                 ):
                     _db_candidates.append((_pid, _u))
+                    _db_rows_map[_pid] = _d
             if _db_candidates:
+                _now_db = now_iso()
                 with concurrent.futures.ThreadPoolExecutor(max_workers=12) as _ex:
                     _futs = {_ex.submit(reachability_probe, _u): (_pid, _u) for (_pid, _u) in _db_candidates}
                     for _fut in concurrent.futures.as_completed(_futs):
                         _pid, _u = _futs[_fut]
+                        _d = _db_rows_map.get(_pid, {})
                         _lats = None
                         try:
                             _lats = _fut.result()
@@ -761,9 +768,29 @@ def sync_db_direct_only(verified_urls) -> dict:
                             _lats = None
                         if _lats and max(_lats) <= FALLBACK_LATENCY_MS:
                             verified_list.append(_u)
+                            _d["consecutiveFailures"] = 0
+                            _d["consecutiveOk"] = int(_d.get("consecutiveOk") or 1) + 1
+                            _d["lastError"] = None
+                            _d["testStatus"] = "active"
+                            _d["lastTestedAt"] = _now_db
+                            if not _d.get("firstVerifiedAt"):
+                                _d["firstVerifiedAt"] = _d.get("createdAt") or _now_db
+                            if not _d.get("expiresAt"):
+                                _exp = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=7)
+                                _d["expiresAt"] = _exp.isoformat().replace("+00:00", "Z")
+                            _con.execute("UPDATE proxyPools SET isActive=1, testStatus='active', data=?, updatedAt=? WHERE id=?", (json.dumps(_d, ensure_ascii=False), _now_db, _pid))
                         else:
-                            # Mark truly dead/laggy DB pool inactive without punishing ipify hiccups
-                            _con.execute("UPDATE proxyPools SET isActive=0, testStatus='error' WHERE id=?", (_pid,))
+                            # Multi-strike grace: degraded before hard error so 7-day residential proxies survive brief spikes
+                            _fails = int(_d.get("consecutiveFailures") or 0) + 1
+                            _is_cred = ("@" in _u) or (_d.get("sourceKind") == "credentialed_isp")
+                            _max_strikes = 3 if _is_cred else 2
+                            _next_status = "error" if _fails >= _max_strikes else "degraded"
+                            _d["consecutiveFailures"] = _fails
+                            _d["totalFailures"] = int(_d.get("totalFailures") or 0) + 1
+                            _d["testStatus"] = _next_status
+                            _d["lastError"] = "Reachability probe timeout/slow"
+                            _d["lastTestedAt"] = _now_db
+                            _con.execute("UPDATE proxyPools SET isActive=0, testStatus=?, data=?, updatedAt=? WHERE id=?", (_next_status, json.dumps(_d, ensure_ascii=False), _now_db, _pid))
                 _con.commit()
             _con.close()
         except Exception:
@@ -888,6 +915,9 @@ def sync_db_direct_only(verified_urls) -> dict:
         return verified_list[slot]
 
     for cid, prov, raw in rows:
+        if prov == "freepi":
+            continue  # freepi managed by freepi_auto_parallel.py (per-account pools)
+    for cid, prov, raw in rows:
         try:
             d = json.loads(raw) if raw else {}
         except Exception:
@@ -915,7 +945,7 @@ def sync_db_direct_only(verified_urls) -> dict:
 
         # Group bindings (proxyPoolId) are never kept active; fall through to direct 1-on-1 binding below.
 
-        target = next_target_for_conn(prov)
+        target = RESI_GW_URL if prov in HEDGED_GATEWAY_PROVIDERS else next_target_for_conn(prov)
         is_current = (curl == target and pid is None and enabled)
         if is_current and not has_transport_err:
             continue
@@ -1078,6 +1108,7 @@ def main():
                 if _act:
                     _active_cnt += 1
             _ts = now_iso()
+            _exp_7d = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=7)).isoformat().replace("+00:00", "Z")
             for v in verified:
                 if _active_cnt >= 40:
                     break
@@ -1086,11 +1117,12 @@ def main():
                     continue
                 _cc = v.get("countryCode") or "XX"
                 _proto = "socks5" if _u.startswith("socks5") else "http"
+                _src_kind = "credentialed_isp" if "@" in _u else "public_feed"
                 _payload = {
                     "name": f"Resi-{v['egressIp']} ({_cc})",
                     "proxyUrl": _u,
                     "type": _proto,
-                    "strictProxy": False,
+                    "strictProxy": True,
                     "noProxy": "127.0.0.1,localhost,",
                     "ingressIp": v.get("ingressIp"),
                     "egressIp": v.get("egressIp"),
@@ -1106,6 +1138,12 @@ def main():
                     "latencyMs": round(float(v.get("latencyMs") or 500)),
                     "jitterMs": round(float(v.get("jitterMs") or 0)),
                     "stabilityPct": 100,
+                    "consecutiveOk": 2,
+                    "consecutiveFailures": 0,
+                    "totalFailures": 0,
+                    "sourceKind": _src_kind,
+                    "firstVerifiedAt": _ts,
+                    "expiresAt": _exp_7d,
                     "lastError": None,
                     "lastTestedAt": _ts,
                     "harvestedBy": "proxy-harvest",

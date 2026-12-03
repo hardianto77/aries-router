@@ -122,6 +122,8 @@ async function runHeavyStartup() {
 
   // Proactive OAuth token refresh (e.g. grok-cli ~6h TTL). Module is idempotent
   // and also started from custom-server.js when that entry is used.
+  // Legacy pure-residential harvester retired: 9router harvester (api/harvester/route.js) is the single backend.
+
   import("@/sse/services/backgroundTokenRefresh.js")
     .then(({ startBackgroundTokenRefresh }) => startBackgroundTokenRefresh())
     .catch((e) => console.log("[BackgroundTokenRefresh] scheduler start failed:", e.message));

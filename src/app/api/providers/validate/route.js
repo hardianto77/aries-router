@@ -8,7 +8,18 @@ import { resolveOllamaLocalHost, resolveXiaomiTokenplanBaseUrl, PROVIDERS } from
 import { openaiToCommandCodeRequest } from "open-sse/translator/request/openai-to-commandcode.js";
 import { buildCommandCodeHeaders } from "open-sse/shared/commandCodeHeaders.js";
 import { resolveQoderCredentials, resolveQoderModels } from "open-sse/services/qoderModels.js";
-import { probeBedrockCredentials } from "open-sse/executors/bedrock.js";
+// Inline minimal Bedrock probe (executors/bedrock.js was removed upstream)
+async function probeBedrockCredentials({ apiKey, providerSpecificData }, fetch) {
+  try {
+    const region = providerSpecificData?.region || "us-east-1";
+    const res = await fetch(`https://bedrock.${region}.amazonaws.com/foundation-models`, {
+      headers: { Authorization: apiKey ? `Bearer ${apiKey}` : "" },
+      signal: AbortSignal.timeout(15000),
+    });
+  } catch (e) {
+    return { valid: false, error: e?.message || "Bedrock probe failed" };
+  }
+}
 import { probeGeminiWebCookie } from "open-sse/services/geminiWebCookie.js";
 import {
   createNousApiKeyProbe,

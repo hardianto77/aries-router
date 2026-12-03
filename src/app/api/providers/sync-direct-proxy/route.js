@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { getProxyPools, getProviderConnections, updateProviderConnection } from "@/models";
-import { distributeHarvestedFairlyToProviders, syncHarvestedToResidentialFiles } from "@/lib/network/pureResidentialHarvester.js";
+import { distributeHarvestedFairlyToProviders, syncHarvestedToResidentialFiles } from "@/lib/network/harvestCore.js";
 import { executeDirectProxySync } from "@/lib/network/directProxySyncEngine";
 
 export const dynamic = "force-dynamic";

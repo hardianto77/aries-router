@@ -198,13 +198,9 @@ export function agyErrorResponse(error) {
         : status >= 500
             ? "provider_error"
             : "invalid_request_error";
-    const headers = { "Content-Type": "application/json" };
-    if (status === 429) {
-        headers["Retry-After"] = String(Math.max(15, Math.ceil(quotaCooldownMs(message) / 1000)));
-    }
     return new Response(JSON.stringify(buildErrorBody(status, message, undefined, { type })), {
         status,
-        headers,
+        headers: { "Content-Type": "application/json" },
     });
 }
 /** A stable conversation id so successive requests of one chat share a session. */
@@ -260,7 +256,7 @@ export async function executeViaAgyCli(request) {
     const tools = bridgeTools(body);
     const modelId = agyModelId(model);
     const connectionId = credentials.connectionId || "default";
-    // Empty workDir keeps agy in its isolated temp workspace instead of scanning aries's server repo
+    // Empty workDir keeps agy in its isolated temp workspace instead of scanning xrouter's server repo
     const workDir = typeof inner.cwd === "string" && inner.cwd ? inner.cwd : "";
     const agyHome = isRecord(credentials?.providerSpecificData) ? homeOf(credentials.providerSpecificData.agyHome) : null;
     const url = `agy-cli://${modelId}`;

@@ -1,0 +1,1543 @@
+import fs from "node:fs";
+import net from "node:net";
+import dns from "node:dns/promises";
+import path from "node:path";
+import { ProxyAgent, Socks5ProxyAgent, fetch as undiciFetch } from "undici";
+import {
+  DATACENTER_KEYWORDS,
+  FORBIDDEN_NON_RESI_HOSTS,
+  maskProxyUrl,
+} from "./residentialProxyEngine.js";
+
+const DATA_DIR = process.env.DATA_DIR || "/home/ubuntu/.aries-router";
+const ASN_CACHE_PATH = path.join(DATA_DIR, "asn_cache.json");
+const COOLDOWN_PATH = path.join(DATA_DIR, "harvest_cooldown.json");
+const POOL_JSON_PATH = path.join(DATA_DIR, "residential_fresh_pool.json");
+const RESI_TXT_PATH = "/home/ubuntu/resi-fresh-alive.txt";
+const RESI_GW_RELOAD_URL = (process.env.RESI_GATEWAY_STATUS_URL || "http://127.0.0.1:20189/status").replace(/\/status$/, "/reload");
+const VPS_PUBLIC_IP = process.env.VPS_PUBLIC_IP || "43.163.99.76";
+
+export const SEVEN_DAY_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+export const COOLDOWN_TTL_MS = 6 * 60 * 60 * 1000;
+const ASN_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const ASN_NEG_TTL_MS = 12 * 60 * 60 * 1000;
+const IPAPI_MIN_GAP_MS = Math.max(400, Number(process.env.IPAPI_MIN_GAP_MS || 1600));
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+export const HARVEST_PROBE_OPTS = {
+  tcpTimeoutMs: 3000,
+  timeoutMs: 8000,
+  maxSingleLatencyMs: 6000,
+  maxAvgLatencyMs: 5000,
+  maxJitterMs: 2000,
+};
+export const REVERIFY_PROBE_OPTS = {
+  tcpTimeoutMs: 4000,
+  timeoutMs: 9000,
+  maxSingleLatencyMs: 7000,
+  maxAvgLatencyMs: 6000,
+  maxJitterMs: 3000,
+};
+const TCP_PRECHECK_TIMEOUT_MS = HARVEST_PROBE_OPTS.tcpTimeoutMs;
+const PROBE_TIMEOUT_MS = HARVEST_PROBE_OPTS.timeoutMs;
+const MAX_SINGLE_LATENCY_MS = HARVEST_PROBE_OPTS.maxSingleLatencyMs;
+const MAX_AVG_LATENCY_MS = HARVEST_PROBE_OPTS.maxAvgLatencyMs;
+const MAX_JITTER_MS = HARVEST_PROBE_OPTS.maxJitterMs;
+
+export const TRANSPORT_ERR_RE = /429|rate.?limit|502|503|504|524|407|402|proxy|timeout|tunnel|fetch failed|ECONNREFUSED|ETIMEDOUT|ECONNRESET/i;
+export const PROXY_RUNTIME_ERR_RE = /407|402|proxy|socks|tunnel|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|fetch failed/i;
+export const HEDGED_GATEWAY_PROVIDERS = new Set([
+  "freepi",
+  "openai-compatible-chat-9740f686-c63d-4c73-9802-d7653278f09c",
+]);
+
+const IPV4_RE = /\b(\d{1,3}(?:\.\d{1,3}){3})\b/;
+const DATACENTER_WORD_RE = /\b(aws|ovh|vps|vpn|tor|cdn|colo|cloud|server|servers|proxy|warp|dedi|hosted|wholesale|transit|backbone|your-server)\b/i;
+const REVERSE_DC_RE = /(?:^|\.)(vps|srv|server|cloud|colo|dedi|ec2|compute|host|hosting|datacenter|amazonaws|googleusercontent|digitalocean|linode|vultr|hetzner|ovh|contabo)\b/i;
+const EDUCATION_RE = /(\buniversity\b|\bcollege\b|\bschool\b|\beducational\b|\bacademi\b|\buniversitas\b|\bcampus\b|\bsurfnet\b|\bresearch\s+network\b|\.edu\b|\.ac\.[a-z]{2}\b)/i;
+
+const EXTRA_DC_KEYWORDS = [
+  "solusindo", "telematika", "selaras citra", "murni makmur", "brightdata", "oxylabs",
+  "smartproxy", "iproyal", "proxyrack", "luminati", "serverfarm", "hostwinds", "vds",
+  "sia veesp", "veesp", "netsec", "digital ocean", "oracle cloud", "netrouting",
+  "terrahost", "clouvider", "velia", "aeza", "stark industries", "changway",
+  "pq hosting", "vdsina", "cactussstp",
+];
+const ALL_DC_KEYWORDS = Array.from(new Set([...DATACENTER_KEYWORDS, ...EXTRA_DC_KEYWORDS]));
+
+export const HARVEST_FEEDS = [
+  { protocol: "http", url: "https://raw.githubusercontent.com/MuRongPIG/Proxy-Master/main/http.txt" },
+  { protocol: "http", url: "https://raw.githubusercontent.com/ErcinDedeoglu/proxies/main/proxies/http.txt" },
+  { protocol: "http", url: "https://raw.githubusercontent.com/zevtyardt/proxy-list/main/http.txt" },
+  { protocol: "http", url: "https://raw.githubusercontent.com/tuanminpay/live-proxy/master/http.txt" },
+  { protocol: "http", url: "https://raw.githubusercontent.com/databay-labs/free-proxy-list/master/http.txt" },
+  { protocol: "socks5", url: "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/protocols/socks5/data.txt" },
+  { protocol: "http", url: "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/protocols/http/data.txt" },
+  { protocol: "socks5", url: "https://raw.githubusercontent.com/hookzof/socks5_list/master/proxy.txt" },
+  { protocol: "http", url: "https://raw.githubusercontent.com/komutan234/Proxy-List-Free/main/proxies/http.txt" },
+  { protocol: "socks5", url: "https://raw.githubusercontent.com/TheSpeedX/SOCKS-List/master/socks5.txt" },
+  { protocol: "http", url: "https://raw.githubusercontent.com/elliottophellia/yakumo/master/results/http/global/http_checked.txt" },
+  { protocol: "http", url: "https://raw.githubusercontent.com/litportnet/free-proxy-list/live/proxies/http.txt" },
+  { protocol: "http", url: "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/http.txt" },
+  { protocol: "http", url: "https://raw.githubusercontent.com/proxylist-to/proxy-list/main/http.txt" },
+  { protocol: "http", url: "https://raw.githubusercontent.com/sunny9577/proxy-scraper/master/generated/http_proxies.txt" },
+  { protocol: "http", url: "https://raw.githubusercontent.com/stormsia/proxy-list/main/working_proxies.txt" },
+  { protocol: "http", url: "https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&proxy_format=protocolipport&format=text&timeout=2500" },
+  { protocol: "socks5", url: "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=socks5&timeout=2500" },
+  { protocol: "http", url: "https://proxylist.geonode.com/api/proxy-list?limit=300&page=1&sort_by=lastChecked&sort_type=desc" },
+  { protocol: "socks5", url: "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/socks5.txt" },
+  { protocol: "http", url: "https://raw.githubusercontent.com/Zaeem20/FREE_PROXIES_LIST/master/http.txt" },
+  { protocol: "http", url: "https://raw.githubusercontent.com/prxchk/proxy-list/main/http.txt" },
+  { protocol: "http", url: "https://raw.githubusercontent.com/vakhov/fresh-proxy-list/master/https.txt" },
+  { protocol: "http", url: "https://raw.githubusercontent.com/roosterkid/openproxylist/main/HTTPS_RAW.txt" },
+  // --- 2026-11-29 expansion: high-churn fresh lists (residential-leaning) ---
+  { protocol: "http", url: "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt" },
+  { protocol: "socks5", url: "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/socks5.txt" },
+  { protocol: "socks5", url: "https://raw.githubusercontent.com/roosterkid/openproxylist/main/SOCKS5_RAW.txt" },
+  { protocol: "http", url: "https://raw.githubusercontent.com/ShiftyTR/Proxy-List/master/http.txt" },
+  { protocol: "http", url: "https://raw.githubusercontent.com/mmpx12/proxy-list/master/http.txt" },
+  { protocol: "http", url: "https://raw.githubusercontent.com/vakhov/fresh-proxy-list/master/http.txt" },
+  { protocol: "socks5", url: "https://raw.githubusercontent.com/vakhov/fresh-proxy-list/master/socks5.txt" },
+  { protocol: "http", url: "https://raw.githubusercontent.com/iplocate/free-proxy-list/main/protocols/http.txt" },
+  { protocol: "socks5", url: "https://raw.githubusercontent.com/iplocate/free-proxy-list/main/protocols/socks5.txt" },
+  { protocol: "http", url: "https://raw.githubusercontent.com/hproxy-com/free-proxy-list/main/http.txt" },
+  { protocol: "http", url: "https://raw.githubusercontent.com/zloi-user/hideip.me/main/http.txt" },
+  { protocol: "socks5", url: "https://raw.githubusercontent.com/zloi-user/hideip.me/main/socks5.txt" },
+];
+
+export function isPublicIPv4(ip) {
+  if (!ip || !/^\d{1,3}(?:\.\d{1,3}){3}$/.test(ip)) return false;
+  const parts = ip.split(".").map(Number);
+  if (parts.some((n) => n < 0 || n > 255)) return false;
+  const [a, b] = parts;
+  if (a === 0 || a === 10 || a === 127 || a >= 224) return false;
+  if (a === 169 && b === 254) return false;
+  if (a === 172 && b >= 16 && b <= 31) return false;
+  if (a === 192 && b === 168) return false;
+  if (a === 100 && b >= 64 && b <= 127) return false;
+  if (ip === VPS_PUBLIC_IP) return false;
+  return true;
+}
+
+export function subnet24(ip) {
+  if (!ip || !/^\d{1,3}(?:\.\d{1,3}){3}$/.test(ip)) return "";
+  return ip.split(".").slice(0, 3).join(".");
+}
+
+export function classifySourceKind(proxyUrl, { fromCustomFeed = false } = {}) {
+  try {
+    const u = new URL(proxyUrl);
+    if (u.username || u.password) return "credentialed_isp";
+  } catch {}
+  return fromCustomFeed ? "custom_feed" : "public_feed";
+}
+
+export function computeSevenDayLifecycle(existingPool = null, nowMs = Date.now()) {
+  const rawFirst = existingPool?.firstVerifiedAt || existingPool?.lastTestedAt || existingPool?.createdAt;
+  const parsedFirst = rawFirst ? Date.parse(rawFirst) : NaN;
+  const firstMs = Number.isFinite(parsedFirst) ? parsedFirst : nowMs;
+  const expiresMs = firstMs + SEVEN_DAY_TTL_MS;
+  const ageHours = Math.max(0, Number(((nowMs - firstMs) / 3600000).toFixed(1)));
+  const remainingDays = Math.max(0, Number(((expiresMs - nowMs) / 86400000).toFixed(2)));
+  return {
+    firstVerifiedAt: new Date(firstMs).toISOString(),
+    expiresAt: new Date(expiresMs).toISOString(),
+    ageHours,
+    remainingDays,
+    expired: nowMs >= expiresMs,
+  };
+}
+
+function writeJsonAtomic(filePath, data) {
+  try {
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    const tmp = `${filePath}.tmp.${process.pid}.${Math.random().toString(36).slice(2, 7)}`;
+    fs.writeFileSync(tmp, JSON.stringify(data), "utf8");
+    fs.renameSync(tmp, filePath);
+  } catch {}
+}
+
+export function loadCooldownMap(nowMs = Date.now(), filePath = COOLDOWN_PATH) {
+  try {
+    if (!fs.existsSync(filePath)) return {};
+    const raw = JSON.parse(fs.readFileSync(filePath, "utf8"));
+    const out = {};
+    for (const [k, v] of Object.entries(raw || {})) {
+      const until = Number(v?.until || 0);
+      if (until > nowMs) {
+        out[k.toLowerCase()] = { until, reason: String(v?.reason || "rate_limit_or_timeout") };
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function recordCooldownProxies(entries = [], ttlMs = COOLDOWN_TTL_MS, filePath = COOLDOWN_PATH) {
+  const list = Array.isArray(entries) ? entries : [];
+  if (list.length === 0) return {};
+  const nowMs = Date.now();
+  const map = loadCooldownMap(nowMs, filePath);
+  for (const item of list) {
+    const rawUrl = typeof item === "string" ? item : item?.url;
+    const norm = String(rawUrl || "").trim().toLowerCase();
+    if (!norm) continue;
+    const reason = typeof item === "object" && item?.reason ? String(item.reason) : "rate_limit_or_timeout";
+    map[norm] = { until: nowMs + Math.max(60000, Number(ttlMs) || COOLDOWN_TTL_MS), reason };
+  }
+  writeJsonAtomic(filePath, map);
+  return map;
+}
+
+export function isProxyInCooldown(proxyUrl, cooldownMap = null, nowMs = Date.now()) {
+  const norm = String(proxyUrl || "").trim().toLowerCase();
+  if (!norm) return false;
+  const map = cooldownMap || loadCooldownMap(nowMs);
+  const entry = map[norm];
+  return Boolean(entry && Number(entry.until || 0) > nowMs);
+}
+
+export function clearCooldownProxy(proxyUrl, filePath = COOLDOWN_PATH) {
+  const norm = String(proxyUrl || "").trim().toLowerCase();
+  if (!norm) return false;
+  const map = loadCooldownMap(Date.now(), filePath);
+  if (!(norm in map)) return false;
+  delete map[norm];
+  writeJsonAtomic(filePath, map);
+  return true;
+}
+
+export function normalizeCandidateLine(raw, defaultProtocol = "http") {
+  const token = String(raw || "").trim().split(/\s+/)[0] || "";
+  if (!token || token.startsWith("#") || token.startsWith("residential://")) return null;
+  let candidate = token;
+  if (!/^(https?|socks5h?):\/\//i.test(candidate)) {
+    if (/^socks4:\/\//i.test(candidate)) return null;
+    const parts = candidate.split(":");
+    if (parts.length === 4 && /^\d+$/.test(parts[1])) {
+      candidate = `${defaultProtocol}://${encodeURIComponent(parts[2])}:${encodeURIComponent(parts[3])}@${parts[0]}:${parts[1]}`;
+    } else if (parts.length === 2 && /^\d+$/.test(parts[1])) {
+      candidate = `${defaultProtocol}://${parts[0]}:${parts[1]}`;
+    } else {
+      return null;
+    }
+  }
+  try {
+    const u = new URL(candidate);
+    const scheme = u.protocol.replace(":", "").toLowerCase();
+    if (!["http", "https", "socks5", "socks5h"].includes(scheme)) return null;
+    const host = (u.hostname || "").toLowerCase();
+    const port = Number(u.port);
+    if (!host || !port || port < 1 || port > 65535) return null;
+    if (FORBIDDEN_NON_RESI_HOSTS.has(host) || host === VPS_PUBLIC_IP) return null;
+    if (host.endsWith(".pvdata.host") || host.endsWith(".stealthtunnel.net") || host.endsWith(".floppydata.com") || host.endsWith(".edu")) {
+      return null;
+    }
+    if (net.isIPv4(host) && !isPublicIPv4(host)) return null;
+    const normalizedScheme = scheme === "socks5h" ? "socks5" : scheme;
+    const auth = u.username ? `${u.username}:${u.password || ""}@` : "";
+    return `${normalizedScheme}://${auth}${host}:${port}`;
+  } catch {
+    return null;
+  }
+}
+
+function loadAsnCache() {
+  try {
+    if (!fs.existsSync(ASN_CACHE_PATH)) return {};
+    const raw = JSON.parse(fs.readFileSync(ASN_CACHE_PATH, "utf8"));
+    const now = Date.now();
+    const out = {};
+    for (const [ip, v] of Object.entries(raw || {})) {
+      const ts = Number(v?._ts || 0) * (Number(v?._ts || 0) < 1e12 ? 1000 : 1);
+      if (v && now - ts < ASN_CACHE_TTL_MS) out[ip] = v;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function classifyAsnStrict(info, { strictNoProxyFlag = true } = {}) {
+  if (!info || (!info.isp && !info.org && !info.as)) {
+    return { ok: false, networkClass: "unverified", proxyFlagged: false, reason: "ASN metadata unavailable (fail-closed)" };
+  }
+  const hosting = Boolean(info.hosting || info.security_hosting);
+  const vpnOrTor = Boolean(info.security_vpn || info.security_tor);
+  const proxyFlagged = Boolean(info.proxy || info.security_proxy);
+  const combined = `${info.isp || ""} ${info.org || ""} ${info.as || ""} ${info.asname || ""} ${info.reverse || ""} ${info.domain || ""}`.toLowerCase();
+
+  if (hosting || info.ipwho_type === "hosting") {
+    return { ok: false, networkClass: "datacenter", proxyFlagged, reason: `Hosting/DC ASN (${info.isp || info.as || "flagged"})` };
+  }
+  if (vpnOrTor) {
+    return { ok: false, networkClass: "datacenter", proxyFlagged, reason: `VPN/Tor ASN (${info.isp || info.as || "flagged"})` };
+  }
+  if (EDUCATION_RE.test(combined)) {
+    return { ok: false, networkClass: "education", proxyFlagged, reason: `Education/Campus ASN (${info.isp || ""})` };
+  }
+  if (info.reverse && REVERSE_DC_RE.test(String(info.reverse))) {
+    return { ok: false, networkClass: "datacenter", proxyFlagged, reason: `Datacenter reverse DNS (${info.reverse})` };
+  }
+  const kw = ALL_DC_KEYWORDS.find((k) => combined.includes(k));
+  if (kw) {
+    return { ok: false, networkClass: "datacenter", proxyFlagged, reason: `Datacenter keyword "${kw}" (${info.isp || ""})` };
+  }
+  const mWord = combined.match(DATACENTER_WORD_RE);
+  if (mWord) {
+    return { ok: false, networkClass: "datacenter", proxyFlagged, reason: `Datacenter pattern "${mWord[1]}" (${info.isp || ""})` };
+  }
+  if (strictNoProxyFlag && proxyFlagged) {
+    return { ok: false, networkClass: "proxy_flagged", proxyFlagged: true, reason: `Proxy-flagged IP (${info.isp || ""})` };
+  }
+  return {
+    ok: true,
+    networkClass: info.mobile ? "mobile" : "residential",
+    proxyFlagged,
+    reason: info.mobile ? "Verified Mobile ISP" : "Verified Pure-Residential ISP",
+  };
+}
+
+export async function lookupAsnBatch(ips = []) {
+  const unique = Array.from(new Set(ips.filter((ip) => isPublicIPv4(ip))));
+  const cache = loadAsnCache();
+  const out = {};
+  const missing = [];
+
+  for (const ip of unique) {
+    const c = cache[ip];
+    if (c && c._neg === true && Date.now() < Number(c._negUntil || 0)) {
+      out[ip] = { query: ip, _neg: true };
+      continue;
+    }
+    // Require secondary security verification (`sec_checked`) unless already flagged DC/proxy.
+    if (c && (c.isp || c.as) && (c.sec_checked === true || c.ipwho_checked === true || c.hosting === true)) {
+      out[ip] = c;
+    } else {
+      if (c) out[ip] = { ...c };
+      missing.push(ip);
+    }
+  }
+
+  // ip-api free tier = 15 batch calls/min. Pace every batch and back off on 429;
+  // stamping failed IPs as negative avoids burning quota on the same DC range each cycle.
+  let batchIdx = 0;
+  for (let i = 0; i < missing.length; i += 80) {
+    const batch = missing.slice(i, i + 80);
+    if (batchIdx++ > 0) await sleep(IPAPI_MIN_GAP_MS);
+    let rows = null;
+    for (let attempt = 0; attempt < 2 && rows === null; attempt++) {
+      try {
+        const res = await fetch(
+          "http://ip-api.com/batch?fields=query,status,country,countryCode,city,isp,org,as,asname,reverse,hosting,proxy,mobile",
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(batch),
+            signal: AbortSignal.timeout(7000),
+          }
+        );
+        if (res.status === 429) {
+          await sleep(4000 + Math.floor(Math.random() * 2500));
+          continue;
+        }
+        if (!res.ok) break;
+        rows = await res.json();
+      } catch {
+        await sleep(1000 + Math.floor(Math.random() * 800));
+      }
+    }
+    for (const r of rows || []) {
+      if (r?.status === "success" && r.query) {
+        out[r.query] = { ...(out[r.query] || {}), ...r };
+      }
+    }
+  }
+
+  // Bound ipwho.is concurrency to avoid silent rate-limiting; fall back to ipinfo.io.
+  await runWithConcurrency(missing, 4, async (ip) => {
+    const cur = out[ip] ? { ...out[ip] } : { query: ip };
+    if (cur.hosting === true) {
+      cur.sec_checked = true;
+      cur._ts = Math.floor(Date.now() / 1000);
+      out[ip] = cur;
+      cache[ip] = cur;
+      return;
+    }
+
+    try {
+      const r = await fetch(`https://ipwho.is/${ip}`, { signal: AbortSignal.timeout(3500) });
+      if (r.ok) {
+        const w = await r.json();
+        if (w && w.success !== false) {
+          cur.ipwho_checked = true;
+          cur.sec_checked = true;
+          cur.ipwho_type = w.type || "";
+          cur.country = cur.country || w.country;
+          cur.countryCode = cur.countryCode || w.country_code;
+          cur.city = cur.city || w.city;
+          cur.isp = cur.isp || w.connection?.isp || w.connection?.org || "";
+          cur.org = cur.org || w.connection?.org || "";
+          cur.domain = cur.domain || w.connection?.domain || "";
+          if (!cur.as && w.connection?.asn) cur.as = `AS${w.connection.asn} ${cur.org || cur.isp}`.trim();
+          cur.security_hosting = Boolean(w.security?.hosting || w.type === "hosting");
+          cur.security_proxy = Boolean(w.security?.proxy);
+          cur.security_vpn = Boolean(w.security?.vpn);
+          cur.security_tor = Boolean(w.security?.tor);
+        }
+      }
+    } catch {}
+
+    if (!cur.sec_checked || (!cur.isp && !cur.as)) {
+      try {
+        const r2 = await fetch(`https://ipinfo.io/${ip}/json`, { signal: AbortSignal.timeout(3500) });
+        if (r2.ok) {
+          const d2 = await r2.json();
+          if (d2?.org) {
+            cur.isp = cur.isp || d2.org;
+            cur.org = cur.org || d2.org;
+            cur.as = cur.as || d2.org;
+            cur.reverse = cur.reverse || d2.hostname || "";
+            cur.countryCode = cur.countryCode || d2.country;
+            cur.country = cur.country || d2.country;
+            cur.city = cur.city || d2.city;
+            cur.sec_checked = true;
+          }
+        }
+      } catch {}
+    }
+
+    if (cur.isp || cur.as) {
+      cur._ts = Math.floor(Date.now() / 1000);
+      out[ip] = cur;
+      cache[ip] = cur;
+    }
+  });
+
+  // Negative cache: IPs we could not classify get parked so the next cycle does not
+  // re-query the same datacenter blocks (quota + latency saver).
+  const negUntil = Date.now() + ASN_NEG_TTL_MS;
+  for (const ip of missing) {
+    const cur = out[ip];
+    if (!cur || (!cur.isp && !cur.as)) {
+      cache[ip] = { query: ip, _neg: true, _negUntil: negUntil, _ts: Math.floor(Date.now() / 1000) };
+    }
+  }
+
+  writeJsonAtomic(ASN_CACHE_PATH, cache);
+  return out;
+}
+
+export async function resolveHostIPv4(hostname) {
+  if (net.isIPv4(hostname)) return hostname;
+  try {
+    const addrs = await dns.resolve4(hostname);
+    return addrs?.[0] || null;
+  } catch {
+    return null;
+  }
+}
+
+export function tcpPrecheck(proxyUrl, timeoutMs = TCP_PRECHECK_TIMEOUT_MS) {
+  return new Promise((resolve) => {
+    let parsed;
+    try { parsed = new URL(proxyUrl); } catch { return resolve(false); }
+    const host = parsed.hostname;
+    const port = Number(parsed.port);
+    if (!host || !port) return resolve(false);
+
+    const sock = new net.Socket();
+    let done = false;
+    const finish = (ok) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      try { sock.destroy(); } catch {}
+      resolve(ok);
+    };
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    sock.once("connect", () => finish(true));
+    sock.once("timeout", () => finish(false));
+    sock.once("error", () => finish(false));
+    try { sock.connect(port, host); } catch { finish(false); }
+  });
+}
+
+function makeAgent(proxyUrl, timeoutMs = PROBE_TIMEOUT_MS) {
+  const parsed = new URL(proxyUrl);
+  const connTimeout = Math.min(2500, timeoutMs);
+  if (parsed.protocol.startsWith("socks5")) {
+    return new Socks5ProxyAgent(proxyUrl, {
+      connectTimeout: connTimeout,
+      headersTimeout: timeoutMs,
+      bodyTimeout: timeoutMs,
+    });
+  }
+  return new ProxyAgent({
+    uri: proxyUrl,
+    connect: { timeout: connTimeout },
+    headersTimeout: timeoutMs,
+    bodyTimeout: timeoutMs,
+  });
+}
+
+export async function probeProxyStrict(proxyUrl, timeoutMs = PROBE_TIMEOUT_MS, options = {}) {
+  const maxSingleLat = Number(options.maxSingleLatencyMs) || MAX_SINGLE_LATENCY_MS;
+  const maxAvgLat = Number(options.maxAvgLatencyMs) || MAX_AVG_LATENCY_MS;
+  const maxJitter = Number(options.maxJitterMs) || MAX_JITTER_MS;
+  const passIndex = Number(options.passIndex) || 0;
+
+  let dispatcher;
+  let hardTimer;
+  const hardLimitMs = Math.max(4000, timeoutMs * 2 + 800);
+  const work = (async () => {
+    try {
+      dispatcher = makeAgent(proxyUrl, timeoutMs);
+      const baseEcho = [
+        "https://api.ipify.org",
+        "https://checkip.amazonaws.com",
+        "https://icanhazip.com",
+      ];
+      const rot = passIndex % baseEcho.length;
+      const echoEndpoints = [...baseEcho.slice(rot), ...baseEcho.slice(0, rot)];
+
+      let egressIp = null;
+      let lat1 = null;
+      let echoEndpoint = null;
+      try {
+        const winner = await Promise.any(
+          echoEndpoints.map(async (ep) => {
+            const t0 = Date.now();
+            const res = await undiciFetch(ep, {
+              dispatcher,
+              signal: AbortSignal.timeout(timeoutMs),
+              headers: { "User-Agent": "Aries-Harvest/2.0" },
+            });
+            const lat = Date.now() - t0;
+            if (res.status === 429 || res.status === 407 || res.status === 402 || res.status === 403 || res.status === 502 || res.status === 503) {
+              throw Object.assign(new Error(`HTTP ${res.status}`), {
+                fatalReason: `HTTP ${res.status}`,
+                rateLimited: res.status === 429,
+                authError: res.status === 407 || res.status === 402,
+              });
+            }
+            if (!res.ok || lat > maxSingleLat) {
+              throw new Error(`HTTP ${res.status} (${lat}ms)`);
+            }
+            const body = await res.text();
+            if (/<html|<head|<title/i.test(body)) throw new Error("HTML challenge");
+            const m = body.match(IPV4_RE);
+            const extractedIp = m?.[1] || null;
+            if (!extractedIp || !isPublicIPv4(extractedIp)) throw new Error("Non-public IP");
+            return { egressIp: extractedIp, lat, endpoint: ep };
+          })
+        );
+        egressIp = winner.egressIp;
+        lat1 = winner.lat;
+        echoEndpoint = winner.endpoint;
+      } catch (aggErr) {
+        const firstErr = aggErr?.errors?.find((e) => e?.fatalReason) || aggErr?.errors?.[0];
+        if (firstErr?.fatalReason) {
+          return {
+            ok: false,
+            reason: firstErr.fatalReason,
+            rateLimited: Boolean(firstErr.rateLimited),
+            authError: Boolean(firstErr.authError),
+          };
+        }
+      }
+      if (!egressIp) return { ok: false, reason: "Echo failed/timeout" };
+
+      // Jitter must be measured against the SAME endpoint: cross-endpoint latency
+      // spread is geography (ipify vs Google edges), not instability of the proxy.
+      const sampleEcho = async () => {
+        const t0 = Date.now();
+        const res = await undiciFetch(echoEndpoint, {
+          dispatcher,
+          signal: AbortSignal.timeout(timeoutMs),
+          headers: { "User-Agent": "Aries-Harvest/2.0" },
+        });
+        const lat = Date.now() - t0;
+        if (!res.ok) throw new Error(`HTTP ${res.status} (${lat}ms)`);
+        if (lat > maxSingleLat) throw new Error(`Slow ${lat}ms`);
+        await res.text();
+        return lat;
+      };
+      let echoA = null;
+      let echoB = null;
+      try {
+        await sampleEcho(); // warm-up: prime keep-alive so TLS handshake is not read as jitter
+        echoA = await sampleEcho();
+        echoB = await sampleEcho();
+      } catch (err) {
+        return { ok: false, reason: err?.message || "Echo repeat failed" };
+      }
+
+      const check204 = async (targetUrl, requireExact204 = true) => {
+        const t0 = Date.now();
+        const res = await undiciFetch(targetUrl, {
+          dispatcher,
+          signal: AbortSignal.timeout(timeoutMs),
+          headers: { "User-Agent": "Aries-Harvest/2.0" },
+        });
+        const lat = Date.now() - t0;
+        if (res.status === 429) return { ok: false, rateLimited: true, reason: "HTTP 429 rate-limited" };
+        if (res.status === 407 || res.status === 402) {
+          return { ok: false, authError: true, reason: `HTTP ${res.status} proxy auth/payment` };
+        }
+        if (res.status === 403 || res.status === 502 || res.status === 503) {
+          return { ok: false, reason: `HTTP ${res.status}` };
+        }
+        if (requireExact204 ? res.status !== 204 : (res.status !== 204 && !res.ok)) {
+          return { ok: false, reason: `HTTP ${res.status}` };
+        }
+        if (lat > maxSingleLat) return { ok: false, reason: `Slow ${lat}ms` };
+        return { ok: true, lat };
+      };
+
+      const [p2, p3] = await Promise.all([
+        check204("https://generativelanguage.googleapis.com/generate_204", true),
+        check204("https://www.gstatic.com/generate_204", true),
+      ]);
+      if (!p2.ok) return p2;
+      if (!p3.ok) return p3;
+
+      const lats = [echoA, echoB, p2.lat, p3.lat];
+      const avgLatencyMs = Math.round(lats.reduce((sum, v) => sum + v, 0) / lats.length);
+      const jitterMs = Math.abs(echoB - echoA);
+      const spreadMs = Math.max(...lats) - Math.min(...lats);
+      if (avgLatencyMs > maxAvgLat) {
+        return { ok: false, reason: `Avg latency ${avgLatencyMs}ms > ${maxAvgLat}ms`, avgLatencyMs, jitterMs, spreadMs };
+      }
+      if (jitterMs > maxJitter) {
+        return { ok: false, reason: `High jitter ${jitterMs}ms (same-endpoint ${echoA}->${echoB}ms)`, avgLatencyMs, jitterMs, spreadMs };
+      }
+
+      const parsed = new URL(proxyUrl);
+      const ingressIp = await resolveHostIPv4(parsed.hostname);
+      if (!isPublicIPv4(ingressIp)) {
+        return { ok: false, reason: "Invalid ingress IP" };
+      }
+
+      return {
+        ok: true,
+        proxyUrl,
+        maskedUrl: maskProxyUrl(proxyUrl),
+        protocol: parsed.protocol.replace(":", ""),
+        ingressIp,
+        egressIp,
+        latencyMs: avgLatencyMs,
+        maxLatencyMs: Math.max(...lats),
+        jitterMs,
+        spreadMs,
+        echoLatMs: echoA,
+        echoRepeatMs: echoB,
+        genaiLatMs: p2.lat,
+        gstaticLatMs: p3.lat,
+        stabilityPct: 100,
+      };
+    } catch (err) {
+      return { ok: false, reason: err?.message || "Probe error" };
+    } finally {
+      clearTimeout(hardTimer);
+      try { Promise.resolve(dispatcher?.destroy?.()).catch(() => {}); } catch {}
+    }
+  })();
+
+  const timeoutGuard = new Promise((resolve) => {
+    hardTimer = setTimeout(() => {
+      try { Promise.resolve(dispatcher?.destroy?.()).catch(() => {}); } catch {}
+      resolve({ ok: false, reason: "Probe hard timeout" });
+    }, hardLimitMs);
+  });
+  return Promise.race([work, timeoutGuard]);
+}
+
+export async function probeProxyMultiPass(proxyUrl, passes = 2, timeoutMs = PROBE_TIMEOUT_MS, options = {}) {
+  const totalPasses = Math.max(1, Math.min(Number(passes) || 2, 4));
+  const results = [];
+  const failures = [];
+  const passDetails = [];
+  for (let i = 0; i < totalPasses; i++) {
+    const res = await probeProxyStrict(proxyUrl, timeoutMs, { ...options, passIndex: i });
+    passDetails.push({
+      pass: i + 1,
+      ok: Boolean(res.ok),
+      egressIp: res.egressIp || null,
+      latencyMs: res.latencyMs || null,
+      jitterMs: res.jitterMs ?? null,
+      spreadMs: res.spreadMs ?? null,
+      genaiLatMs: res.genaiLatMs ?? null,
+      gstaticLatMs: res.gstaticLatMs ?? null,
+      reason: res.ok ? null : (res.reason || "Probe failed"),
+    });
+    if (!res.ok) {
+      failures.push({ ...res, pass: i + 1 });
+      continue;
+    }
+    if (results.length > 0 && res.egressIp !== results[0].egressIp) {
+      return {
+        ok: false,
+        rotatingEgress: true,
+        reason: `Unstable rotating egress (${results[0].egressIp} -> ${res.egressIp})`,
+        passes: passDetails,
+      };
+    }
+    results.push(res);
+    if (i + 1 < totalPasses) {
+      await new Promise((r) => setTimeout(r, 150));
+    }
+  }
+  if (failures.length > 0 || results.length === 0) {
+    const first = failures[0] || { reason: "Probe failed", latencyMs: null };
+    return { ...first, ok: false, reason: `pass ${first.pass || 1}: ${first.reason}`, passes: passDetails };
+  }
+  const avgLatencyMs = Math.round(results.reduce((s, r) => s + r.latencyMs, 0) / results.length);
+  const maxLatencyMs = Math.max(...results.map((r) => r.maxLatencyMs || r.latencyMs));
+  const jitterMs = Math.max(...results.map((r) => r.jitterMs || 0));
+  return {
+    ...results[results.length - 1],
+    latencyMs: avgLatencyMs,
+    maxLatencyMs,
+    jitterMs,
+    passesOk: totalPasses,
+    passes: passDetails,
+  };
+}
+
+export async function fetchFeedCandidates(maxScan = 15000, customFeeds = [], options = {}) {
+  const {
+    excludeUrls = null,
+    includeLocalSeeds = true,
+    includePreviousPoolFile = false,
+  } = options || {};
+  const excludedSet = excludeUrls instanceof Set ? excludeUrls : new Set(Array.isArray(excludeUrls) ? excludeUrls : []);
+  const cooldownMap = loadCooldownMap();
+  const asnCache = loadAsnCache();
+  const seen = new Set();
+  const feedCandidates = [];
+  const seedCandidates = [];
+
+  const feeds = [
+    ...HARVEST_FEEDS.map((f) => ({ ...f, isCustom: false })),
+    ...(Array.isArray(customFeeds) ? customFeeds : [])
+      .map((u) => String(u || "").trim())
+      .filter((u) => u.startsWith("http"))
+      .map((url) => ({ protocol: "http", url, isCustom: true })),
+  ];
+
+  await Promise.allSettled(
+    feeds.map(async ({ protocol, url, isCustom }) => {
+      try {
+        const res = await fetch(url, {
+          headers: { "User-Agent": "Mozilla/5.0" },
+          signal: AbortSignal.timeout(4500),
+        });
+        if (!res.ok) return;
+        const text = await res.text();
+        if (url.includes("geonode.com")) {
+          const data = JSON.parse(text);
+          for (const row of data?.data || []) {
+            const proto = (row.protocols || []).includes("socks5") ? "socks5" : protocol;
+            const norm = normalizeCandidateLine(`${proto}://${row.ip}:${row.port}`, proto);
+            if (norm && !seen.has(norm) && !excludedSet.has(norm.toLowerCase()) && !isProxyInCooldown(norm, cooldownMap)) {
+              seen.add(norm);
+              if (isCustom) seedCandidates.push(norm);
+              else feedCandidates.push(norm);
+            }
+          }
+          return;
+        }
+        for (const line of text.split(/\r?\n/)) {
+          const norm = normalizeCandidateLine(line, protocol);
+          if (norm && !seen.has(norm) && !excludedSet.has(norm.toLowerCase()) && !isProxyInCooldown(norm, cooldownMap)) {
+            seen.add(norm);
+            if (isCustom) seedCandidates.push(norm);
+            else feedCandidates.push(norm);
+          }
+        }
+      } catch {}
+    })
+  );
+
+  // Only read verified clean residential seeds (never polluted datacenter seed files).
+  if (includeLocalSeeds && includePreviousPoolFile) {
+    if (fs.existsSync(POOL_JSON_PATH)) {
+      try {
+        const raw = JSON.parse(fs.readFileSync(POOL_JSON_PATH, "utf8"));
+        for (const n of raw?.nodes || []) {
+          const norm = normalizeCandidateLine(n?.url || "");
+          if (norm && !seen.has(norm) && !excludedSet.has(norm.toLowerCase()) && !isProxyInCooldown(norm, cooldownMap)) {
+            seen.add(norm);
+            seedCandidates.push(norm);
+          }
+        }
+      } catch {}
+    }
+    if (fs.existsSync(RESI_TXT_PATH)) {
+      try {
+        const text = fs.readFileSync(RESI_TXT_PATH, "utf8");
+        for (const line of text.split(/\r?\n/)) {
+          const norm = normalizeCandidateLine(line, "http");
+          if (norm && !seen.has(norm) && !excludedSet.has(norm.toLowerCase()) && !isProxyInCooldown(norm, cooldownMap)) {
+            seen.add(norm);
+            seedCandidates.push(norm);
+          }
+        }
+      } catch {}
+    }
+  }
+
+  feedCandidates.sort(() => Math.random() - 0.5);
+  seedCandidates.sort(() => Math.random() - 0.5);
+  const combined = [...seedCandidates.slice(0, 600), ...feedCandidates, ...seedCandidates.slice(600)];
+  const cachedResiFirst = [];
+  const uncachedFeed = [];
+  const hostCounts = new Map();
+  for (const u of combined) {
+    const host = new URL(u).hostname;
+    const cached = asnCache[host];
+    if (cached && (cached.sec_checked === true || cached.ipwho_checked === true || cached.hosting === true)) {
+      const verdict = classifyAsnStrict(cached, { strictNoProxyFlag: true });
+      if (!verdict.ok) continue;
+      const cnt = hostCounts.get(host) || 0;
+      if (cnt >= 2) continue;
+      hostCounts.set(host, cnt + 1);
+      cachedResiFirst.push(u);
+      continue;
+    }
+    const cnt = hostCounts.get(host) || 0;
+    if (cnt >= 2) continue;
+    hostCounts.set(host, cnt + 1);
+    uncachedFeed.push(u);
+  }
+  const filtered = [...cachedResiFirst, ...uncachedFeed];
+
+  return filtered.slice(0, Math.max(50, Math.min(Number(maxScan) || 15000, 45000)));
+}
+
+export async function runWithConcurrency(items, concurrency, fn, shouldStop) {
+  let idx = 0;
+  async function worker() {
+    while (idx < items.length) {
+      if (shouldStop && shouldStop()) break;
+      const cur = idx++;
+      await fn(items[cur], cur);
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(concurrency, Math.max(1, items.length)) }, worker));
+}
+
+export function syncHarvestedToResidentialFiles(pools = []) {
+  try {
+    const activeResi = pools
+      .filter((p) => p?.isActive !== false && p?.proxyUrl && p?.isResidential === true && p?.ipType !== "datacenter" && p?.proxyFlagged !== true &&
+        (p?.testStatus == null || p?.testStatus === "active" || p?.testStatus === "working") && !(Number(p?.consecutiveFailures) > 0) && !p?.lastError)
+      .sort((a, b) => (a.latencyMs || 9999) - (b.latencyMs || 9999));
+
+    const nodes = activeResi.slice(0, 80).map((p) => ({
+      url: p.proxyUrl,
+      maskedUrl: maskProxyUrl(p.proxyUrl),
+      ingressIp: p.ingressIp || p.egressIp || null,
+      egressIp: p.egressIp || null,
+      latencyMs: p.latencyMs || 500,
+      jitterMs: p.jitterMs || 0,
+      country: p.country || p.loc || null,
+      countryCode: p.countryCode || p.loc || null,
+      city: p.city || null,
+      isp: p.isp || null,
+      asn: p.asn || null,
+      networkClass: p.networkClass || "residential",
+      proxyFlagged: Boolean(p.proxyFlagged),
+      isResidential: true,
+      sourceKind: p.sourceKind || classifySourceKind(p.proxyUrl),
+      firstVerifiedAt: p.firstVerifiedAt || p.createdAt || p.lastTestedAt || new Date().toISOString(),
+      expiresAt: p.expiresAt || null,
+      verifiedAt: p.lastTestedAt || new Date().toISOString(),
+    }));
+
+    fs.mkdirSync(path.dirname(POOL_JSON_PATH), { recursive: true });
+    fs.writeFileSync(
+      POOL_JSON_PATH,
+      JSON.stringify({ updatedAt: new Date().toISOString(), count: nodes.length, nodes }, null, 2)
+    );
+    fs.writeFileSync(RESI_TXT_PATH, nodes.map((n) => n.url).join("\n") + (nodes.length ? "\n" : ""));
+    fetch(RESI_GW_RELOAD_URL, { method: "POST", signal: AbortSignal.timeout(2500) }).catch(() => {});
+  } catch {}
+}
+
+export function isHarvestManagedPool(pool) {
+  if (!pool) return false;
+  const n = String(pool.name || "");
+  return (
+    pool.harvestedBy === "proxy-harvest" ||
+    n.startsWith("Resi-") ||
+    n.startsWith("harvest-") ||
+    n.startsWith("seren-") ||
+    n.startsWith("FreeProxy-") ||
+    n.startsWith("Proxy-cron-") ||
+    pool.resiManager === true
+  );
+}
+
+export function getMaxFailureStrikes() {
+  // Zero-tolerance policy: a pool that fails a single verification pass is
+  // evicted from the harvest module immediately. Any degraded/failed state is
+  // never persisted. Override only for deliberate debugging via env.
+  const env = Number(process.env.HARVEST_MAX_FAILURE_STRIKES);
+  return Number.isFinite(env) && env >= 1 ? Math.floor(env) : 1;
+}
+
+function computeStabilityPct(okCount, failCount) {
+  const total = Math.max(1, okCount + failCount);
+  return Math.max(0, Math.min(100, Math.round((okCount / total) * 100)));
+}
+
+function resolveAsnVerdictWithCacheFallback(ip, asnInfo, existingPool, strictNoProxyFlag) {
+  if (asnInfo && (asnInfo.isp || asnInfo.org || asnInfo.as)) {
+    return {
+      verdict: classifyAsnStrict(asnInfo, { strictNoProxyFlag }),
+      info: asnInfo,
+      source: "live",
+    };
+  }
+  if (existingPool?.isResidential === true && existingPool?.isp && existingPool?.asn) {
+    const cachedInfo = {
+      isp: existingPool.isp,
+      as: existingPool.asn,
+      country: existingPool.country || null,
+      countryCode: existingPool.countryCode || null,
+      city: existingPool.city || null,
+      hosting: existingPool.ipType === "datacenter",
+      proxy: Boolean(existingPool.proxyFlagged),
+      mobile: existingPool.networkClass === "mobile",
+    };
+    return {
+      verdict: classifyAsnStrict(cachedInfo, { strictNoProxyFlag }),
+      info: cachedInfo,
+      source: "cached",
+    };
+  }
+  return {
+    verdict: classifyAsnStrict(null, { strictNoProxyFlag }),
+    info: {},
+    source: "unavailable",
+  };
+}
+
+export async function probeProxyDeep(rawProxyUrl, { strictNoProxyFlag = true, existingPool = null } = {}) {
+  const testedAt = new Date().toISOString();
+  const normalizedUrl = normalizeCandidateLine(rawProxyUrl);
+  if (!normalizedUrl) {
+    return {
+      ok: false,
+      verdict: "invalid_url",
+      reason: "Invalid proxy URL or blocked/private/non-residential host",
+      proxyUrl: maskProxyUrl(String(rawProxyUrl || "")),
+      normalizedUrl: null,
+      protocol: null,
+      ingressIp: null,
+      egressIp: null,
+      tcpMs: null,
+      latencyMs: null,
+      jitterMs: null,
+      passes: [],
+      asn: { ingress: null, egress: null },
+      testedAt,
+    };
+  }
+
+  let parsed;
+  try {
+    parsed = new URL(normalizedUrl);
+  } catch {
+    return {
+      ok: false,
+      verdict: "invalid_url",
+      reason: "Malformed proxy URL",
+      proxyUrl: maskProxyUrl(normalizedUrl),
+      normalizedUrl: null,
+      protocol: null,
+      ingressIp: null,
+      egressIp: null,
+      tcpMs: null,
+      latencyMs: null,
+      jitterMs: null,
+      passes: [],
+      asn: { ingress: null, egress: null },
+      testedAt,
+    };
+  }
+
+  const resolvedIngressIp = await resolveHostIPv4(parsed.hostname);
+  const tcpStart = Date.now();
+  const tcpOk = await tcpPrecheck(normalizedUrl, REVERIFY_PROBE_OPTS.tcpTimeoutMs);
+  const tcpMs = Date.now() - tcpStart;
+
+  if (!tcpOk) {
+    const asnMap = resolvedIngressIp ? await lookupAsnBatch([resolvedIngressIp]).catch(() => ({})) : {};
+    const inRes = resolvedIngressIp
+      ? resolveAsnVerdictWithCacheFallback(resolvedIngressIp, asnMap[resolvedIngressIp], existingPool, strictNoProxyFlag)
+      : null;
+    return {
+      ok: false,
+      verdict: "tcp_failed",
+      reason: `TCP connect failed/timeout (${tcpMs}ms)`,
+      proxyUrl: maskProxyUrl(normalizedUrl),
+      normalizedUrl,
+      protocol: parsed.protocol.replace(":", ""),
+      ingressIp: resolvedIngressIp,
+      egressIp: null,
+      tcpMs,
+      latencyMs: null,
+      jitterMs: null,
+      passes: [],
+      asn: {
+        ingress: inRes ? { ip: resolvedIngressIp, ...inRes.verdict, ...inRes.info, source: inRes.source } : null,
+        egress: null,
+      },
+      testedAt,
+    };
+  }
+
+  const probe = await probeProxyMultiPass(normalizedUrl, 2, REVERIFY_PROBE_OPTS.timeoutMs, REVERIFY_PROBE_OPTS);
+  if (!probe.ok) {
+    const asnMap = resolvedIngressIp ? await lookupAsnBatch([resolvedIngressIp]).catch(() => ({})) : {};
+    const inRes = resolvedIngressIp
+      ? resolveAsnVerdictWithCacheFallback(resolvedIngressIp, asnMap[resolvedIngressIp], existingPool, strictNoProxyFlag)
+      : null;
+    const verdict = probe.authError
+      ? "auth_failed"
+      : probe.rotatingEgress
+        ? "rotating_egress"
+        : probe.rateLimited
+          ? "rate_limited"
+          : "tls_failed";
+    return {
+      ok: false,
+      verdict,
+      reason: probe.reason || "2/2 TLS / AI edge probe failed",
+      rateLimited: Boolean(probe.rateLimited),
+      authError: Boolean(probe.authError),
+      rotatingEgress: Boolean(probe.rotatingEgress),
+      proxyUrl: maskProxyUrl(normalizedUrl),
+      normalizedUrl,
+      protocol: parsed.protocol.replace(":", ""),
+      ingressIp: resolvedIngressIp,
+      egressIp: probe.passes?.find((x) => x.egressIp)?.egressIp || null,
+      tcpMs,
+      latencyMs: null,
+      jitterMs: null,
+      passes: probe.passes || [],
+      asn: {
+        ingress: inRes ? { ip: resolvedIngressIp, ...inRes.verdict, ...inRes.info, source: inRes.source } : null,
+        egress: null,
+      },
+      testedAt,
+    };
+  }
+
+  const ips = Array.from(new Set([probe.ingressIp, probe.egressIp].filter(Boolean)));
+  const asnMap = ips.length ? await lookupAsnBatch(ips).catch(() => ({})) : {};
+  const inRes = resolveAsnVerdictWithCacheFallback(probe.ingressIp, asnMap[probe.ingressIp], existingPool, strictNoProxyFlag);
+  const egRes = resolveAsnVerdictWithCacheFallback(probe.egressIp, asnMap[probe.egressIp], existingPool, strictNoProxyFlag);
+
+  const inSummary = {
+    ip: probe.ingressIp,
+    isp: inRes.info.isp || null,
+    as: inRes.info.as || null,
+    countryCode: inRes.info.countryCode || null,
+    country: inRes.info.country || null,
+    city: inRes.info.city || null,
+    hosting: Boolean(inRes.info.hosting || inRes.info.security_hosting),
+    proxyFlagged: Boolean(inRes.verdict.proxyFlagged),
+    networkClass: inRes.verdict.networkClass,
+    ok: inRes.verdict.ok,
+    reason: inRes.verdict.reason,
+    source: inRes.source,
+  };
+  const egSummary = {
+    ip: probe.egressIp,
+    isp: egRes.info.isp || null,
+    as: egRes.info.as || null,
+    countryCode: egRes.info.countryCode || null,
+    country: egRes.info.country || null,
+    city: egRes.info.city || null,
+    hosting: Boolean(egRes.info.hosting || egRes.info.security_hosting),
+    proxyFlagged: Boolean(egRes.verdict.proxyFlagged),
+    networkClass: egRes.verdict.networkClass,
+    ok: egRes.verdict.ok,
+    reason: egRes.verdict.reason,
+    source: egRes.source,
+  };
+
+  if (!inRes.verdict.ok || !egRes.verdict.ok) {
+    const failedSide = !egRes.verdict.ok ? egRes.verdict : inRes.verdict;
+    const verdict = failedSide.networkClass === "proxy_flagged" ? "proxy_flagged" : "datacenter_blocked";
+    return {
+      ok: false,
+      verdict,
+      reason: !egRes.verdict.ok ? `Egress: ${egRes.verdict.reason}` : `Ingress: ${inRes.verdict.reason}`,
+      proxyUrl: maskProxyUrl(normalizedUrl),
+      normalizedUrl,
+      protocol: probe.protocol,
+      ingressIp: probe.ingressIp,
+      egressIp: probe.egressIp,
+      tcpMs,
+      latencyMs: probe.latencyMs,
+      jitterMs: probe.jitterMs,
+      passes: probe.passes || [],
+      asn: { ingress: inSummary, egress: egSummary },
+      countryCode: egSummary.countryCode,
+      country: egSummary.country,
+      city: egSummary.city,
+      isp: egSummary.isp,
+      as: egSummary.as,
+      networkClass: egSummary.networkClass,
+      proxyFlagged: Boolean(inSummary.proxyFlagged || egSummary.proxyFlagged),
+      testedAt,
+    };
+  }
+
+  return {
+    ok: true,
+    verdict: "valid_residential",
+    reason: `2/2 TLS + Dual-ASN ${egSummary.networkClass === "mobile" ? "Mobile ISP" : "Pure-Residential"} verified`,
+    proxyUrl: maskProxyUrl(normalizedUrl),
+    normalizedUrl,
+    protocol: probe.protocol,
+    ingressIp: probe.ingressIp,
+    egressIp: probe.egressIp,
+    tcpMs,
+    latencyMs: probe.latencyMs,
+    jitterMs: probe.jitterMs,
+    passes: probe.passes || [],
+    asn: { ingress: inSummary, egress: egSummary },
+    countryCode: egSummary.countryCode,
+    country: egSummary.country,
+    city: egSummary.city,
+    isp: egSummary.isp,
+    as: egSummary.as,
+    networkClass: egSummary.networkClass,
+    proxyFlagged: Boolean(inSummary.proxyFlagged || egSummary.proxyFlagged),
+    testedAt,
+  };
+}
+
+export async function applyProbeResultToPool({ pool, probeResult, updateProxyPool }) {
+  const lifecycle = computeSevenDayLifecycle(pool);
+  const prevOk = Number.isFinite(Number(pool.consecutiveOk)) ? Number(pool.consecutiveOk) : 1;
+  const prevFails = Number.isFinite(Number(pool.consecutiveFailures)) ? Number(pool.consecutiveFailures) : 0;
+  const totalFails = Number.isFinite(Number(pool.totalFailures)) ? Number(pool.totalFailures) : prevFails;
+  const nowIso = probeResult.testedAt || new Date().toISOString();
+
+  if (probeResult.ok) {
+    clearCooldownProxy(pool.proxyUrl);
+    const nextOk = prevOk + 1;
+    const updated = {
+      ...pool,
+      isActive: true,
+      strictProxy: true,
+      testStatus: "active",
+      lastError: null,
+      lastTestedAt: nowIso,
+      firstVerifiedAt: lifecycle.firstVerifiedAt,
+      expiresAt: lifecycle.expiresAt,
+      consecutiveOk: nextOk,
+      consecutiveFailures: 0,
+      totalFailures: totalFails,
+      stabilityPct: computeStabilityPct(nextOk, totalFails),
+      sourceKind: pool.sourceKind || classifySourceKind(pool.proxyUrl),
+      ingressIp: probeResult.ingressIp || pool.ingressIp || null,
+      egressIp: probeResult.egressIp || pool.egressIp || null,
+      latencyMs: probeResult.latencyMs ?? pool.latencyMs ?? null,
+      jitterMs: probeResult.jitterMs ?? pool.jitterMs ?? null,
+      country: probeResult.country || pool.country || null,
+      countryCode: probeResult.countryCode || pool.countryCode || null,
+      city: probeResult.city || pool.city || null,
+      isp: (probeResult.isp || pool.isp || "Residential").slice(0, 28),
+      asn: probeResult.as || pool.asn || null,
+      networkClass: probeResult.networkClass || pool.networkClass || "residential",
+      ipType: "residential",
+      isResidential: true,
+      proxyFlagged: Boolean(probeResult.proxyFlagged),
+      harvestedBy: "proxy-harvest",
+    };
+    if (typeof updateProxyPool === "function") await updateProxyPool(pool.id, updated);
+    return updated;
+  }
+
+  const isHardAsnBlock = probeResult.verdict === "datacenter_blocked" || probeResult.verdict === "proxy_flagged";
+  const nextFails = prevFails + 1;
+  const nextTotalFails = totalFails + 1;
+  // Zero-tolerance: a failed verification is terminal ("dead"); a degraded pool
+  // is never written back into the harvest pool list.
+  const testStatus = isHardAsnBlock ? probeResult.verdict : "dead";
+  const updated = {
+    ...pool,
+    isActive: false,
+    testStatus,
+    lastError: probeResult.reason || "Probe validation failed",
+    lastTestedAt: nowIso,
+    firstVerifiedAt: lifecycle.firstVerifiedAt,
+    expiresAt: lifecycle.expiresAt,
+    consecutiveOk: prevOk,
+    consecutiveFailures: nextFails,
+    totalFailures: nextTotalFails,
+    stabilityPct: computeStabilityPct(prevOk, nextTotalFails),
+    ipType: probeResult.verdict === "datacenter_blocked" ? "datacenter" : (pool.ipType || "residential"),
+    isResidential: probeResult.verdict === "datacenter_blocked" ? false : (pool.isResidential === true),
+    proxyFlagged: Boolean(probeResult.proxyFlagged ?? pool.proxyFlagged),
+    harvestedBy: "proxy-harvest",
+  };
+  if (typeof updateProxyPool === "function") await updateProxyPool(pool.id, updated);
+  return updated;
+}
+
+export async function probeHarvestedPools({
+  getProxyPools,
+  updateProxyPool,
+  strictNoProxyFlag = true,
+  concurrency = 8,
+} = {}) {
+  const all = await getProxyPools();
+  const nowMs = Date.now();
+  const managed = all.filter((p) => isHarvestManagedPool(p) && !computeSevenDayLifecycle(p, nowMs).expired);
+  const results = [];
+  let passed = 0;
+  let degraded = 0;
+  let failed = 0;
+  let datacenterBlocked = 0;
+
+  await runWithConcurrency(managed, concurrency, async (pool) => {
+    const probeResult = await probeProxyDeep(pool.proxyUrl, { strictNoProxyFlag, existingPool: pool });
+    const updated = await applyProbeResultToPool({ pool, probeResult, updateProxyPool });
+    if (probeResult.ok) passed++;
+    else if (probeResult.verdict === "datacenter_blocked" || probeResult.verdict === "proxy_flagged") {
+      datacenterBlocked++;
+      failed++;
+    } else if (updated.testStatus === "degraded") {
+      degraded++;
+    } else {
+      failed++;
+    }
+    results.push({
+      id: pool.id,
+      name: pool.name,
+      proxyUrl: maskProxyUrl(pool.proxyUrl),
+      testStatus: updated.testStatus,
+      probe: probeResult,
+    });
+  });
+
+  const refreshed = await getProxyPools();
+  syncHarvestedToResidentialFiles(refreshed);
+  const lats = results.map((r) => r.probe?.latencyMs).filter((n) => Number.isFinite(n));
+  const avgLatencyMs = lats.length ? Math.round(lats.reduce((a, b) => a + b, 0) / lats.length) : null;
+
+  return {
+    summary: {
+      total: managed.length,
+      passed,
+      degraded,
+      failed,
+      datacenterBlocked,
+      avgLatencyMs,
+    },
+    results,
+  };
+}
+
+export async function pruneAndVerifyHarvestedPools({
+  getProxyPools,
+  updateProxyPool,
+  deleteProxyPools,
+  getProviderConnections = null,
+  strictNoProxyFlag = true,
+}) {
+  const [all, conns] = await Promise.all([
+    getProxyPools(),
+    typeof getProviderConnections === "function" ? getProviderConnections().catch(() => []) : Promise.resolve([]),
+  ]);
+  const boundIds = new Set(
+    (conns || []).map((c) => c?.providerSpecificData?.proxyPoolId).filter(Boolean)
+  );
+  const suspectRuntimeUrls = new Set();
+  for (const c of conns || []) {
+    if (!c || c.isActive === false) continue;
+    const url = String(c?.providerSpecificData?.connectionProxyUrl || "").trim();
+    if (!url || url.includes("127.0.0.1:20188") || url.startsWith("residential://")) continue;
+    if (typeof c.lastError === "string" && PROXY_RUNTIME_ERR_RE.test(c.lastError)) {
+      suspectRuntimeUrls.add(url.toLowerCase());
+    }
+  }
+
+  const managed = all.filter((p) => isHarvestManagedPool(p) && !boundIds.has(p.id));
+  const toDelete = [];
+  const cooldownEntries = [];
+  const kept = [];
+  const degradedList = [];
+  const seenEgress = new Set();
+  const seenIngress = new Set();
+  let datacenterBlocked = 0;
+  let deadOrRateLimited = 0;
+  let expiredSevenDay = 0;
+  const nowMs = Date.now();
+
+  const probeResults = [];
+  await runWithConcurrency(managed, 16, async (pool) => {
+    const lc = computeSevenDayLifecycle(pool, nowMs);
+    if (lc.expired) {
+      toDelete.push(pool.id);
+      expiredSevenDay++;
+      return;
+    }
+
+    const aliveTcp = await tcpPrecheck(pool.proxyUrl, REVERIFY_PROBE_OPTS.tcpTimeoutMs);
+    const probe = aliveTcp
+      ? await probeProxyMultiPass(pool.proxyUrl, 2, REVERIFY_PROBE_OPTS.timeoutMs, REVERIFY_PROBE_OPTS)
+      : { ok: false, reason: "TCP connect failed/timeout" };
+
+    if (!probe.ok) {
+      const normUrl = String(pool.proxyUrl || "").trim().toLowerCase();
+      const hasRuntimeErr = suspectRuntimeUrls.has(normUrl);
+      if (probe.rateLimited) {
+        cooldownEntries.push({ url: pool.proxyUrl, reason: probe.reason || "HTTP 429" });
+      } else if (hasRuntimeErr) {
+        cooldownEntries.push({ url: pool.proxyUrl, reason: "runtime_proxy_failure" });
+      }
+      // Zero-tolerance: any TCP/echo/probe failure (including "Pass 1: Echo
+      // failed/timeout") evicts the pool instead of persisting it as degraded.
+      toDelete.push(pool.id);
+      deadOrRateLimited++;
+      return;
+    }
+    clearCooldownProxy(pool.proxyUrl);
+    probeResults.push({ pool, probe, lifecycle: lc });
+  });
+
+  if (cooldownEntries.length > 0) {
+    recordCooldownProxies(cooldownEntries);
+  }
+
+  const ips = Array.from(new Set(probeResults.flatMap(({ probe }) => [probe.ingressIp, probe.egressIp]).filter(Boolean)));
+  const asnMap = ips.length ? await lookupAsnBatch(ips) : {};
+
+  probeResults.sort((a, b) => a.probe.latencyMs - b.probe.latencyMs);
+
+  for (const { pool, probe, lifecycle } of probeResults) {
+    const inRes = resolveAsnVerdictWithCacheFallback(probe.ingressIp, asnMap[probe.ingressIp], pool, strictNoProxyFlag);
+    const egRes = resolveAsnVerdictWithCacheFallback(probe.egressIp, asnMap[probe.egressIp], pool, strictNoProxyFlag);
+    if (!inRes.verdict.ok || !egRes.verdict.ok) {
+      toDelete.push(pool.id);
+      datacenterBlocked++;
+      continue;
+    }
+    if (seenIngress.has(probe.ingressIp) || seenEgress.has(probe.egressIp)) {
+      toDelete.push(pool.id);
+      continue;
+    }
+    seenIngress.add(probe.ingressIp);
+    seenEgress.add(probe.egressIp);
+
+    const egInfo = egRes.info || {};
+    const prevOk = Number.isFinite(Number(pool.consecutiveOk)) ? Number(pool.consecutiveOk) : 1;
+    const totalFails = Number.isFinite(Number(pool.totalFailures)) ? Number(pool.totalFailures) : 0;
+    const nextOk = prevOk + 1;
+    const updated = {
+      ...pool,
+      isActive: true,
+      strictProxy: true,
+      testStatus: "active",
+      lastError: null,
+      lastTestedAt: new Date().toISOString(),
+      firstVerifiedAt: lifecycle.firstVerifiedAt,
+      expiresAt: lifecycle.expiresAt,
+      consecutiveOk: nextOk,
+      consecutiveFailures: 0,
+      totalFailures: totalFails,
+      sourceKind: pool.sourceKind || classifySourceKind(pool.proxyUrl),
+      ingressIp: probe.ingressIp,
+      egressIp: probe.egressIp,
+      latencyMs: probe.latencyMs,
+      jitterMs: probe.jitterMs,
+      stabilityPct: computeStabilityPct(nextOk, totalFails),
+      country: egInfo.country || pool.country || null,
+      countryCode: egInfo.countryCode || pool.countryCode || null,
+      city: egInfo.city || pool.city || null,
+      isp: egInfo.isp || pool.isp || null,
+      asn: egInfo.as || pool.asn || null,
+      networkClass: egRes.verdict.networkClass,
+      ipType: "residential",
+      isResidential: true,
+      proxyFlagged: egRes.verdict.proxyFlagged || inRes.verdict.proxyFlagged,
+      harvestedBy: "proxy-harvest",
+    };
+    await updateProxyPool(pool.id, updated);
+    kept.push(updated);
+  }
+
+  if (toDelete.length > 0) {
+    await deleteProxyPools(toDelete);
+  }
+  syncHarvestedToResidentialFiles(kept);
+  return {
+    checked: managed.length,
+    kept: kept.length,
+    degraded: degradedList.length,
+    deleted: toDelete.length,
+    datacenterBlocked,
+    deadOrRateLimited,
+    expiredSevenDay,
+  };
+}
+
+const LOCAL_DIRECT_PROVIDERS = new Set([
+  "local-device", "searxng", "edge-tts", "google-tts", "devin-cli", "opencode",
+  "openai-compatible-chat-openhop", "openai-compatible-chat-kilo",
+]);
+
+/**
+ * Distribute verified pure-residential proxies fairly (round-robin interleaved)
+ * directly to active external provider connections (proxyPoolId = null, ZERO group proxies),
+ * while preserving hedged local gateway bindings for high-concurrency providers.
+ */
+export function buildFairProviderAssignments(connections = [], verifiedProxies = []) {
+  const cooldownMap = loadCooldownMap();
+  const eligible = (verifiedProxies || [])
+    .filter((p) =>
+      p?.proxyUrl &&
+      p?.isActive !== false &&
+      p?.isResidential === true &&
+      p?.ipType !== "datacenter" &&
+      p?.proxyFlagged !== true &&
+      // Zero-strike policy: degraded proxies and any proxy with recorded
+      // failures (TCP connect failed/timeout, Echo failed/timeout, etc.) are
+      // never distributed to provider connections or written to pool files.
+      (p?.testStatus == null || p?.testStatus === "active") &&
+      !(Number(p?.consecutiveFailures) > 0) &&
+      !p?.lastError &&
+      !isProxyInCooldown(p.proxyUrl, cooldownMap)
+    )
+    .sort((a, b) => ((a.latencyMs || 9999) + (a.jitterMs || 0) * 0.5) - ((b.latencyMs || 9999) + (b.jitterMs || 0) * 0.5));
+  const fastOnly = eligible.filter((p) => !Number.isFinite(p.latencyMs) || p.latencyMs <= 950);
+  const cleanProxies = fastOnly.length >= 10 ? fastOnly : eligible;
+
+  if (cleanProxies.length === 0) {
+    return { updates: [], providerStats: {}, totalExternalConnections: 0, distinctProxiesUsed: 0 };
+  }
+
+  const byProv = new Map();
+  for (const c of connections || []) {
+    if (!c || c.isActive === false || LOCAL_DIRECT_PROVIDERS.has(c.provider)) continue;
+    const curProxy = String(c?.providerSpecificData?.connectionProxyUrl || "");
+    if (HEDGED_GATEWAY_PROVIDERS.has(c.provider)) continue; // freepi & hedged: own per-account pool assignment
+    const bUrl = String(c?.providerSpecificData?.baseUrl || c?.baseUrl || "");
+    if (/^https?:\/\/(127\.0\.0\.1|localhost)(:|\/|$)/i.test(bUrl)) continue;
+    if (!byProv.has(c.provider)) byProv.set(c.provider, []);
+    byProv.get(c.provider).push(c);
+  }
+
+  const providers = Array.from(byProv.keys()).sort((a, b) => {
+    const diff = byProv.get(a).length - byProv.get(b).length;
+    return diff !== 0 ? diff : a.localeCompare(b);
+  });
+
+  const updates = [];
+  const providerStats = {};
+  const usedUrls = new Set();
+  const K = cleanProxies.length;
+
+  providers.forEach((prov, pIdx) => {
+    const conns = byProv.get(prov);
+    const urlsForProv = new Set();
+    let minLat = Infinity;
+    let maxLat = 0;
+
+    conns.forEach((conn, cIdx) => {
+      const slot = (pIdx + cIdx) % K;
+      const picked = cleanProxies[slot];
+      const psd = conn.providerSpecificData || {};
+      const alreadySet =
+        (psd.connectionProxyEnabled === true || psd.connectionProxyEnabled === 1) &&
+        (psd.proxyPoolId === null || psd.proxyPoolId === undefined) &&
+        psd.connectionProxyUrl === picked.proxyUrl &&
+        !conn.lastError;
+
+      urlsForProv.add(picked.proxyUrl);
+      usedUrls.add(picked.proxyUrl);
+      if (Number.isFinite(picked.latencyMs)) {
+        minLat = Math.min(minLat, picked.latencyMs);
+        maxLat = Math.max(maxLat, picked.latencyMs);
+      }
+
+      if (!alreadySet) {
+        updates.push({
+          id: conn.id,
+          provider: prov,
+          proxyUrl: picked.proxyUrl,
+        });
+      }
+    });
+
+    providerStats[prov] = {
+      connections: conns.length,
+      distinctProxies: urlsForProv.size,
+      minLatencyMs: minLat === Infinity ? null : minLat,
+      maxLatencyMs: maxLat || null,
+    };
+  });
+
+  return {
+    updates,
+    providerStats,
+    totalExternalConnections: providers.reduce((sum, p) => sum + byProv.get(p).length, 0),
+    distinctProxiesUsed: usedUrls.size,
+  };
+}
+
+export async function distributeHarvestedFairlyToProviders({
+  getProxyPools,
+  getProviderConnections,
+  updateProviderConnection,
+}) {
+  const [pools, conns] = await Promise.all([
+    getProxyPools(),
+    getProviderConnections(),
+  ]);
+  const cleanProxies = pools.filter(
+    (p) => p?.isActive !== false && p?.proxyUrl && p?.isResidential === true && p?.ipType !== "datacenter" && p?.proxyFlagged !== true
+  );
+  const plan = buildFairProviderAssignments(conns, cleanProxies);
+
+  if (plan.updates.length > 0 && typeof updateProviderConnection === "function") {
+    for (const u of plan.updates) {
+      const conn = conns.find((c) => c.id === u.id);
+      if (!conn) continue;
+      const nextPsd = {
+        ...(conn.providerSpecificData || {}),
+        connectionProxyEnabled: true,
+        proxyPoolId: null,
+        connectionProxyUrl: u.proxyUrl,
+        connectionNoProxy: conn.providerSpecificData?.connectionNoProxy || "127.0.0.1,localhost,",
+      };
+      await updateProviderConnection(u.id, {
+        providerSpecificData: nextPsd,
+        connectionProxyEnabled: true,
+        proxyPoolId: null,
+        connectionProxyUrl: u.proxyUrl,
+        testStatus: "active",
+        lastError: null,
+      });
+    }
+  }
+
+  return {
+    updatedConnections: plan.updates.length,
+    totalExternalConnections: plan.totalExternalConnections,
+    distinctProxiesUsed: plan.distinctProxiesUsed,
+    providersCovered: Object.keys(plan.providerStats).length,
+    providerStats: plan.providerStats,
+    groupProxyPoolsCreated: 0,
+  };
+}

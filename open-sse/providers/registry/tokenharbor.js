@@ -37,13 +37,11 @@ export default {
   // in particular), so this stays deliberately small and is only the offline
   // fallback. Ids are bare — Token Harbor does not prefix them by upstream vendor.
   models: [
-    { id: "claude-opus-5.5", name: "Claude Opus 5.5" },
-    { id: "claude-sonnet-5", name: "Claude Sonnet 5" },
-    { id: "gpt-6-astra", name: "GPT-6 Astra" },
-    { id: "gpt-6-sol", name: "GPT-6 Sol" },
     { id: "deepseek-v4.1-flash:free", name: "DeepSeek V4.1 Flash (Free)" },
-    { id: "grok-4.7", name: "Grok 4.7" },
+    { id: "deepseek-v4-flash:free", name: "DeepSeek V4 Flash (Free)" },
+    { id: "mimo-v2.5:free", name: "MiMo v2.5 (Free)" },
+    { id: "mimo-v2.6-flash:free", name: "MiMo v2.6 Flash (Free)" },
   ],
-  modelsFetcher: { url: "https://tokenharbor.ai/v1/models", type: "openai" },
+  // modelsFetcher disabled: free-tier keys only reach :free models; paid ids return 402/429
   passthroughModels: true,
 };

@@ -22,7 +22,7 @@ try {
   } catch {}
 }
 
-const DB_PATH = process.env.DATABASE_PATH || "/root/.aries/db/data.sqlite";
+const DB_PATH = process.env.DATABASE_PATH || "/home/ubuntu/.aries-router/db/data.sqlite";
 const AG_BASE = "https://daily-cloudcode-pa.googleapis.com/v1internal";
 const UA = "Antigravity/2.11.0 darwin/24.0.0";
 
@@ -37,13 +37,21 @@ let cache = { at: 0, value: null };
 function readToken() {
   try {
     const db = new DatabaseSync(DB_PATH, { readOnly: true });
-    const row = db
-      .prepare("SELECT data FROM providerConnections WHERE provider = 'antigravity' AND isActive = 1 LIMIT 1")
-      .get();
+    const rows = db
+      .prepare("SELECT data FROM providerConnections WHERE provider = 'antigravity' AND isActive = 1")
+      .all();
     db.close();
-    if (!row?.data) return null;
-    const parsed = JSON.parse(row.data);
-    return parsed.accessToken || null;
+    // pilih token dgn expiresAt paling jauh (paling segar)
+    let best = null;
+    for (const row of rows) {
+      if (!row?.data) continue;
+      try {
+        const d = JSON.parse(row.data);
+        if (!d.accessToken) continue;
+        if (!best || String(d.expiresAt || "") > String(best.expiresAt || "")) best = d;
+      } catch {}
+    }
+    return best?.accessToken || null;
   } catch {
     return null;
   }

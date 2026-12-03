@@ -748,7 +748,7 @@ export async function handleChatCore({ body, stripRefusal = false, modelInfo, cr
     }
   }
 
-  const effectiveStripRefusal = Boolean(stripRefusal || body?._stripRefusal);
+  const effectiveStripRefusal = Boolean(stripRefusal || body?._stripRefusal || body?._breachStripRefusal);
   const sharedCtx = { provider, model, body, stripRefusal: effectiveStripRefusal, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, requestedModel, clientRawRequest, onRequestSuccess, pxpipe: pxpipeSummary, reqTag, log, pluginResult, semanticCacheEnabled, sourceFormat };
   const appendLog = (extra) => appendRequestLog({ model: trackedModel, provider, connectionId, ...extra }).catch(() => { })
   const trackDone = () => trackPendingRequest(trackedModel, provider, connectionId, false);

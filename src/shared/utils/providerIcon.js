@@ -15,6 +15,9 @@ const ICON_ALIASES = {
   "minimax-code": "minimax",
   "minimax-code-global": "minimax",
   zcode: "glm",
+  jb: "jetbrains",
+  grazie: "jetbrains",
+  junie: "jetbrains",
 };
 
 const TYPE_PREFIX_ALIASES = {

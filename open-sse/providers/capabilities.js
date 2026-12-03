@@ -706,12 +706,12 @@ let catalogSource = null;
  */
 export function setCatalogSource(source) {
   catalogSource = source;
-  if (typeof globalThis !== "undefined") globalThis.__ariesCatalogSource = source;
+  if (typeof globalThis !== "undefined") globalThis.__9rCatalogSource = source;
 }
 
 function getCatalogSource() {
   if (typeof globalThis === "undefined") return catalogSource;
-  return globalThis.__ariesCatalogSource || null;
+  return globalThis.__9rCatalogSource || null;
 }
 
 // Apply the synced catalog + name heuristic on top of a table-resolved result.
@@ -778,7 +778,16 @@ function isCommandCodeTextOnly(model) {
   }
   return false;
 }
+// freepi free-tier accounts reject ALL image input (403 image_input_not_allowed),
+// regardless of model vision flags from models.dev. Force vision:false so the
+// modality stripper removes images before they ever reach freepi.
 export function getCapabilitiesForModel(provider, model) {
+  const caps = _getCapabilitiesForModel(provider, model);
+  if (provider === "freepi") caps.vision = false;
+  return caps;
+}
+
+function _getCapabilitiesForModel(provider, model) {
   if (!model) return { ...DEFAULT_CAPABILITIES };
 
   // Canonical exact lookup strips vendor prefix: "anthropic/claude-opus-4.7" -> "claude-opus-4.7".

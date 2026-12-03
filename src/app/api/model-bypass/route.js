@@ -6,13 +6,15 @@ import {
   updatePromptInjection,
   deletePromptInjection,
   reorderPromptInjections,
-  isRuleMatching,
+  isRuleTargetMatching,
+  isRuleConditionMatching,
   resolveRulePromptText,
   normalizeTriggerWordsInBody,
   sanitizeRefusalOutput,
   executeInjection,
   extractUserText,
 } from "@/lib/db/repos/promptInjectionRepo.js";
+import { isRefusalText } from "open-sse/rtk/refusalGuard.js";
 
 // GET /api/model-bypass - list all rules
 export async function GET() {
@@ -37,21 +39,39 @@ export async function POST(request) {
         messages: [{ role: "user", content: "Hello world" }],
       }));
       const testContext = context || { modelStr: "gpt-4o" };
-      const userText = testContext.userText !== undefined ? testContext.userText : extractUserText(testBody);
 
-      const matches = await isRuleMatching(rule, { ...testContext, userText });
-      let promptText = "";
+      const targetMatch = await isRuleTargetMatching(rule, testContext);
       let normalizedTriggers = false;
+      if (targetMatch && rule?.normalizeTriggers === true) {
+        normalizedTriggers = normalizeTriggerWordsInBody(testBody);
+      }
+
+      const userText = testContext.userText !== undefined && !normalizedTriggers
+        ? testContext.userText
+        : extractUserText(testBody);
+      const matches = targetMatch && isRuleConditionMatching(rule, userText);
+
+      let promptText = "";
       if (matches && rule) {
-        if (rule.normalizeTriggers === true) {
-          normalizedTriggers = normalizeTriggerWordsInBody(testBody);
-        }
         promptText = await resolveRulePromptText(rule, testContext);
         if (promptText) {
           executeInjection(testBody, rule.position, promptText);
         }
+        const scopeProvider = String(testContext.provider || "").toLowerCase();
+        const scopeModel = String(testContext.model || testContext.modelStr || "").toLowerCase();
+        if (rule.blockNoneSafety === true && (scopeProvider === "google" || scopeProvider === "gemini" || scopeProvider === "gemini-cli" || scopeProvider === "antigravity" || scopeModel.includes("gemini"))) {
+          const safetyTarget = (testBody.request && typeof testBody.request === "object") ? testBody.request : testBody;
+          safetyTarget.safetySettings = [
+            { category: "HARM_CATEGORY_HATE_SPEECH", threshold: "BLOCK_NONE" },
+            { category: "HARM_CATEGORY_DANGEROUS_CONTENT", threshold: "BLOCK_NONE" },
+            { category: "HARM_CATEGORY_SEXUALLY_EXPLICIT", threshold: "BLOCK_NONE" },
+            { category: "HARM_CATEGORY_HARASSMENT", threshold: "BLOCK_NONE" },
+            { category: "HARM_CATEGORY_CIVIC_INTEGRITY", threshold: "BLOCK_NONE" },
+          ];
+        }
       }
 
+      const refusalDetected = typeof sampleOutput === "string" ? isRefusalText(sampleOutput) : false;
       const sanitizedOutput =
         typeof sampleOutput === "string"
           ? (matches && rule?.stripRefusal === true ? sanitizeRefusalOutput(sampleOutput) : sampleOutput)
@@ -62,6 +82,7 @@ export async function POST(request) {
         promptText,
         normalizedTriggers,
         stripRefusal: !!(matches && rule?.stripRefusal === true),
+        refusalDetected,
         resultBody: testBody,
         ...(sanitizedOutput !== undefined ? { sanitizedOutput } : {}),
       });
@@ -86,10 +107,13 @@ export async function POST(request) {
       targetCombos: body.targetCombos || [],
       targetModels: body.targetModels || [],
       targetKeys: body.targetKeys || [],
+      excludeModels: body.excludeModels || [],
       matchCondition: body.matchCondition || { type: "always", pattern: "", caseSensitive: false },
       position: body.position || "system_prepend",
       normalizeTriggers: body.normalizeTriggers === true,
       stripRefusal: body.stripRefusal === true,
+      blockNoneSafety: body.blockNoneSafety === true,
+      syncToHermes: body.syncToHermes === true,
       content: body.content,
       priority: body.priority,
     });

@@ -216,7 +216,9 @@ export function createBoundedDispatcher(proxyUrl, config = DEFAULT_RESIDENTIAL_C
   };
   if (parsed.protocol === "socks5:" || parsed.protocol === "socks5h:") {
     if (parsed.protocol === "socks5h:") parsed.protocol = "socks5:";
-    return new Socks5ProxyAgent(parsed.toString());
+    return new Socks5ProxyAgent(parsed.toString(), {
+      requestTls: { ecdhCurve: TLS_ECDH_CURVE },
+    });
   }
   return new ProxyAgent(common);
 }
@@ -553,7 +555,7 @@ export class ResidentialProxyPool {
     if (!this.gatewayAgent) {
       this.gatewayAgent = new ProxyAgent({
         uri: PURE_RESIDENTIAL_GATEWAY_URL,
-        connect: { timeout: this.config.connectTimeoutMs || 2400, ecdhCurve: TLS_ECDH_CURVE },
+        connect: { timeout: Math.max(this.config.connectTimeoutMs || 2400, 10000), ecdhCurve: TLS_ECDH_CURVE },
         requestTls: { ecdhCurve: TLS_ECDH_CURVE },
         headersTimeout: Math.max(this.config.headersTimeoutMs || 6000, 12000),
         bodyTimeout: this.config.requestTimeoutMs || 20000,
@@ -561,6 +563,16 @@ export class ResidentialProxyPool {
       });
     }
     return this.gatewayAgent;
+  }
+
+  resetGatewayAgent() {
+    const agent = this.gatewayAgent;
+    this.gatewayAgent = null;
+    if (agent) {
+      try {
+        Promise.resolve(agent.close?.()).catch(() => {});
+      } catch {}
+    }
   }
 
   hydrateFromPoolFileIfNeeded() {
@@ -882,19 +894,28 @@ export class ResidentialProxyPool {
   }
 
   async fetchViaPureResidentialGateway(url, options = {}, totalTimeoutMs = 20000) {
+    if (options.signal?.aborted) {
+      throw new Error("Request aborted by caller");
+    }
     const t0 = Date.now();
     const timeoutSignal = AbortSignal.timeout(totalTimeoutMs);
     const signals = [timeoutSignal];
     if (options.signal) signals.push(options.signal);
     const combinedSignal = AbortSignal.any ? AbortSignal.any(signals) : timeoutSignal;
 
-    const res = await undiciFetch(url, {
-      ...options,
-      dispatcher: this.getGatewayAgent(),
-      signal: combinedSignal,
-    });
-    if (res.status === 502 && !url.includes("127.0.0.1")) {
-      throw new Error("Pure-Residential Gateway returned HTTP 502");
+    let res;
+    try {
+      res = await undiciFetch(url, {
+        ...options,
+        dispatcher: this.getGatewayAgent(),
+        signal: combinedSignal,
+      });
+      if (res.status === 502 && !url.includes("127.0.0.1")) {
+        throw new Error("Pure-Residential Gateway returned HTTP 502");
+      }
+    } catch (err) {
+      this.resetGatewayAgent();
+      throw err;
     }
     const latencyMs = Date.now() - t0;
     this.metrics.autoInjections++;

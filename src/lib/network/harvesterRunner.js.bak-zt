@@ -1,0 +1,475 @@
+import fs from "node:fs";
+import path from "node:path";
+import {
+  createProxyPool,
+  createProxyPools,
+  deleteProxyPools,
+  getProviderConnections,
+  getProxyPools,
+  updateProviderConnection,
+  updateProxyPool,
+} from "@/models";
+import {
+  HARVEST_FEEDS,
+  SEVEN_DAY_TTL_MS,
+  TRANSPORT_ERR_RE,
+  classifyAsnStrict,
+  classifySourceKind,
+  computeSevenDayLifecycle,
+  distributeHarvestedFairlyToProviders,
+  fetchFeedCandidates,
+  getMaxFailureStrikes,
+  isHarvestManagedPool,
+  isProxyInCooldown,
+  loadCooldownMap,
+  lookupAsnBatch,
+  probeProxyMultiPass,
+  pruneAndVerifyHarvestedPools,
+  recordCooldownProxies,
+  runWithConcurrency,
+  subnet24,
+  syncHarvestedToResidentialFiles,
+  tcpPrecheck,
+} from "@/lib/network/pureResidentialHarvester.js";
+import { maskProxyUrl } from "@/lib/network/residentialProxyEngine.js";
+
+const DATA_DIR = process.env.DATA_DIR || "/home/ubuntu/.aries-router";
+const CONFIG_PATH = path.join(DATA_DIR, "harvester_config.json");
+
+function readPersistedConfig() {
+  try {
+    if (!fs.existsSync(CONFIG_PATH)) return null;
+    return JSON.parse(fs.readFileSync(CONFIG_PATH, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+export function saveHarvesterConfig(state) {
+  try {
+    fs.mkdirSync(path.dirname(CONFIG_PATH), { recursive: true });
+    const tmp = `${CONFIG_PATH}.tmp.${process.pid}`;
+    const payload = {
+      running: Boolean(state.running && Number(state.loopIntervalMinutes) > 0),
+      loopIntervalMinutes: Number(state.loopIntervalMinutes) || 0,
+      targetCount: Number(state.targetCount) || 60,
+      maxCandidates: Number(state.maxCandidates) || 60000,
+      strictNoProxyFlag: state.strictNoProxyFlag !== false,
+      customFeeds: Array.isArray(state.customFeeds) ? state.customFeeds : [],
+      updatedAt: new Date().toISOString(),
+    };
+    fs.writeFileSync(tmp, JSON.stringify(payload, null, 2), "utf8");
+    fs.renameSync(tmp, CONFIG_PATH);
+  } catch {}
+}
+
+export function getHarvesterState() {
+  if (!global._ariesHarvesterState) {
+    const saved = readPersistedConfig();
+    global._ariesHarvesterState = {
+      running: Boolean(saved?.running && Number(saved?.loopIntervalMinutes) > 0),
+      _inCycle: false,
+      loopIntervalMinutes: Number(saved?.loopIntervalMinutes) || 0,
+      targetCount: Number(saved?.targetCount) || 60,
+      maxCandidates: Number(saved?.maxCandidates) || 60000,
+      strictNoProxyFlag: saved?.strictNoProxyFlag !== false,
+      customFeeds: Array.isArray(saved?.customFeeds) ? saved.customFeeds : [],
+      timer: null,
+      currentRunId: null,
+      lastRunAt: null,
+      lastAdded: 0,
+      lastTested: 0,
+      lastDatacenterBlocked: 0,
+      lastDeadOrRateLimited: 0,
+      lastPruned: 0,
+      lastExpiredSevenDay: 0,
+      lastMessage: "Idle — Ready to harvest 7-Day pure-residential IPs",
+      history: [],
+    };
+  }
+  return global._ariesHarvesterState;
+}
+
+export async function executeHarvestCycle(target = 15, maxScan = 15000, customFeeds = [], strictNoProxyFlag = true) {
+  const state = getHarvesterState();
+  if (state._inCycle) return;
+  state._inCycle = true;
+  const runId = new Date().toISOString();
+  state.currentRunId = runId;
+  state.lastRunAt = runId;
+  state.lastAdded = 0;
+  state.lastTested = 0;
+  state.lastDatacenterBlocked = 0;
+  state.lastDeadOrRateLimited = 0;
+  state.lastPruned = 0;
+  state.lastExpiredSevenDay = 0;
+  state.lastMessage = `Verifying 7-Day pool & pruning dead/DC/429 proxies toward target ${target}...`;
+
+  let rollbackSnapshot = [];
+  let addedCount = 0;
+
+  try {
+    // 1. Re-verify existing managed pools (2/2 TLS + dual-ASN + 7-Day TTL + runtime 429/timeout eviction).
+    const pruneStats = await pruneAndVerifyHarvestedPools({
+      getProxyPools,
+      updateProxyPool,
+      deleteProxyPools,
+      getProviderConnections,
+      strictNoProxyFlag: Boolean(strictNoProxyFlag),
+    });
+    state.lastPruned = pruneStats.deleted;
+    state.lastDatacenterBlocked = pruneStats.datacenterBlocked;
+    state.lastDeadOrRateLimited = pruneStats.deadOrRateLimited;
+    state.lastExpiredSevenDay = pruneStats.expiredSevenDay || 0;
+
+    const [existingPools, conns] = await Promise.all([
+      getProxyPools(),
+      getProviderConnections().catch(() => []),
+    ]);
+    const boundIds = new Set(
+      (conns || []).filter((c) => c?.isActive !== false).map((c) => c?.providerSpecificData?.proxyPoolId).filter(Boolean)
+    );
+
+    const unhealthyManaged = existingPools.filter((p) => {
+      if (!isHarvestManagedPool(p) || boundIds.has(p.id)) return false;
+      if (
+        p.testStatus === "dead" ||
+        p.testStatus === "retired" ||
+        p.testStatus === "datacenter_blocked" ||
+        p.ipType === "datacenter" ||
+        computeSevenDayLifecycle(p).expired ||
+        (strictNoProxyFlag && p.proxyFlagged === true)
+      ) {
+        return true;
+      }
+      const fails = Number(p.consecutiveFailures) || 0;
+      const maxStrikes = getMaxFailureStrikes(p);
+      if (p.testStatus === "degraded" && fails < maxStrikes) return false;
+      if (p.testStatus === "error" && fails > 0 && fails < maxStrikes) return false;
+      return p.isActive === false && p.testStatus !== "degraded";
+    });
+    if (unhealthyManaged.length > 0) {
+      await deleteProxyPools(unhealthyManaged.map((p) => p.id));
+      state.lastPruned += unhealthyManaged.length;
+    }
+
+    const unhealthySet = new Set(unhealthyManaged.map((p) => p.id));
+    const remainingBound = existingPools.filter((p) => !unhealthySet.has(p.id));
+    const survivingManaged = remainingBound.filter(
+      (p) =>
+        isHarvestManagedPool(p) &&
+        p.isActive !== false &&
+        p.testStatus === "active" &&
+        p.isResidential === true &&
+        !computeSevenDayLifecycle(p).expired
+    );
+    rollbackSnapshot = survivingManaged.slice();
+
+    const previousUrls = new Set(
+      remainingBound.map((p) => p.proxyUrl?.toLowerCase().trim()).filter(Boolean)
+    );
+    const existingIngress = new Set(remainingBound.map((p) => p.ingressIp).filter(Boolean));
+    const existingEgress = new Set(remainingBound.map((p) => p.egressIp).filter(Boolean));
+    const subnetCounts = new Map();
+    for (const p of remainingBound) {
+      const sub = subnet24(p.egressIp);
+      if (sub) subnetCounts.set(sub, (subnetCounts.get(sub) || 0) + 1);
+    }
+
+    // Growth + churn: a cycle must keep topping up even when the pool already
+    // meets target, otherwise TTL decay silently shrinks it (old behaviour: +0 forever).
+    const hardCap = Math.max(1, Math.round(target * 1.25));
+    const headroom = Math.max(0, target - survivingManaged.length);
+    const minTopUp = Math.max(1, Number(process.env.HARVEST_MIN_TOPUP || 4));
+    const needed = survivingManaged.length >= hardCap
+      ? 0
+      : Math.max(1, Math.min(headroom || minTopUp, 24), minTopUp);
+    let scannedCount = 0;
+    const addedItems = [];
+    const addedRefs = [];
+
+    if (needed > 0) {
+      const effectiveMaxScan = Math.max(maxScan, 35000);
+      const candidates = await fetchFeedCandidates(effectiveMaxScan, customFeeds, {
+        excludeUrls: previousUrls,
+        includeLocalSeeds: true,
+        includePreviousPoolFile: false,
+      });
+      const unadded = candidates.filter((u) => !previousUrls.has(u.toLowerCase()));
+      state.lastMessage = `Keeping ${survivingManaged.length} 7-Day healthy · scanning ${unadded.length} candidates for +${needed} fresh...`;
+
+      const WAVE_SIZE = 1000;
+      const CONCURRENCY = 120;
+      const rateLimitedBatch = [];
+
+      for (let offset = 0; offset < unadded.length && addedCount < needed; offset += WAVE_SIZE) {
+        if (!state.running && state.loopIntervalMinutes === 0) break;
+        const chunk = unadded.slice(offset, offset + WAVE_SIZE);
+        const remainingNeeded = needed - addedCount;
+        const tlsTargetForWave = Math.max(remainingNeeded * 6, 36);
+        const wavePassed = [];
+
+        await runWithConcurrency(
+          chunk,
+          CONCURRENCY,
+          async (proxyUrl) => {
+            if (!state.running && state.loopIntervalMinutes === 0) return;
+            if (wavePassed.length >= tlsTargetForWave) return;
+
+            scannedCount++;
+            state.lastTested = scannedCount;
+            const tcpOk = await tcpPrecheck(proxyUrl);
+            if (!tcpOk) {
+              state.lastDeadOrRateLimited++;
+              return;
+            }
+
+            // Require 2/2 consecutive strict HTTPS TLS passes to block flaky/timeout proxies.
+            const res = await probeProxyMultiPass(proxyUrl, 2);
+            if (!res.ok) {
+              state.lastDeadOrRateLimited++;
+              if (res.rateLimited) {
+                rateLimitedBatch.push({ url: proxyUrl, reason: res.reason || "HTTP 429" });
+              }
+              return;
+            }
+            wavePassed.push(res);
+          },
+          () => wavePassed.length >= tlsTargetForWave || (!state.running && state.loopIntervalMinutes === 0)
+        );
+
+        if (wavePassed.length === 0) {
+          state.lastMessage = `Checked ${scannedCount}/${unadded.length} candidates · ${survivingManaged.length + addedCount}/${target} 7-Day verified...`;
+          continue;
+        }
+
+        state.lastMessage = `Dual-ASN verifying ${wavePassed.length} 2/2-TLS proxies (${survivingManaged.length + addedCount}/${target})...`;
+        const ips = Array.from(new Set(wavePassed.flatMap((r) => [r.ingressIp, r.egressIp]).filter(Boolean)));
+        const asnMap = ips.length ? await lookupAsnBatch(ips) : {};
+        wavePassed.sort((a, b) => a.latencyMs - b.latencyMs || a.jitterMs - b.jitterMs);
+
+        const nowMs = Date.now();
+        for (const r of wavePassed) {
+          if (addedCount >= needed) break;
+
+          const inVerdict = classifyAsnStrict(asnMap[r.ingressIp], { strictNoProxyFlag });
+          const egVerdict = classifyAsnStrict(asnMap[r.egressIp], { strictNoProxyFlag });
+          if (!inVerdict.ok || !egVerdict.ok) {
+            state.lastDatacenterBlocked++;
+            continue;
+          }
+          if (existingIngress.has(r.ingressIp) || existingEgress.has(r.egressIp)) {
+            continue;
+          }
+          const sub = subnet24(r.egressIp);
+          if (sub && (subnetCounts.get(sub) || 0) >= 2) {
+            continue;
+          }
+
+          existingIngress.add(r.ingressIp);
+          existingEgress.add(r.egressIp);
+          if (sub) subnetCounts.set(sub, (subnetCounts.get(sub) || 0) + 1);
+
+          const egInfo = asnMap[r.egressIp] || {};
+          const cc = egInfo.countryCode || "XX";
+          const ispShort = (egInfo.isp || "Residential").slice(0, 28);
+          const name = `Resi-${r.egressIp} (${cc})`;
+          const nowIso = new Date(nowMs).toISOString();
+          const expiresAt = new Date(nowMs + SEVEN_DAY_TTL_MS).toISOString();
+          const sourceKind = classifySourceKind(r.proxyUrl, {
+            fromCustomFeed: Array.isArray(customFeeds) && customFeeds.length > 0,
+          });
+
+          const createdPool = await createProxyPool({
+            name,
+            proxyUrl: r.proxyUrl,
+            type: r.protocol === "socks5" ? "socks5" : "http",
+            isActive: true,
+            strictProxy: true,
+            noProxy: "127.0.0.1,localhost,",
+            ingressIp: r.ingressIp,
+            egressIp: r.egressIp,
+            country: egInfo.country || null,
+            countryCode: cc,
+            city: egInfo.city || null,
+            isp: ispShort,
+            asn: egInfo.as || null,
+            networkClass: egVerdict.networkClass,
+            ipType: "residential",
+            isResidential: true,
+            proxyFlagged: egVerdict.proxyFlagged || inVerdict.proxyFlagged,
+            latencyMs: r.latencyMs,
+            jitterMs: r.jitterMs,
+            stabilityPct: 100,
+            consecutiveOk: r.passesOk || 2,
+            consecutiveFailures: 0,
+            totalFailures: 0,
+            sourceKind,
+            firstVerifiedAt: nowIso,
+            expiresAt,
+            testStatus: "active",
+            lastError: null,
+            lastTestedAt: nowIso,
+            harvestedBy: "proxy-harvest",
+            harvestRunId: runId,
+          });
+
+          if (createdPool?.id) addedRefs.push({ id: createdPool.id, proxyUrl: r.proxyUrl });
+
+          addedCount++;
+          state.lastAdded = addedCount;
+          addedItems.push({
+            proxyUrl: maskProxyUrl(r.proxyUrl),
+            egressIp: r.egressIp,
+            cc,
+            isp: ispShort,
+            latencyMs: r.latencyMs,
+            jitterMs: r.jitterMs,
+            networkClass: egVerdict.networkClass,
+            sourceKind,
+          });
+        }
+      }
+
+      // Smoke test the freshly inserted proxies once more with the re-verify budget:
+      // drops dead-on-arrival entries that pass TLS but time out on real traffic.
+      if (addedRefs.length > 0) {
+        const deadRefs = [];
+        await runWithConcurrency(addedRefs, 6, async (ref) => {
+          const re = await probeProxyMultiPass(ref.proxyUrl, 1, 4500).catch(() => null);
+          if (!re || !re.ok) deadRefs.push(ref);
+        });
+        if (deadRefs.length > 0) {
+          await deleteProxyPools(deadRefs.map((d) => d.id)).catch(() => {});
+          addedCount = Math.max(0, addedCount - deadRefs.length);
+          state.lastAdded = addedCount;
+          state.lastMessage = `Dropped ${deadRefs.length} dead-on-arrival after insert smoke test`;
+        }
+      }
+
+      if (rateLimitedBatch.length > 0) {
+        recordCooldownProxies(rateLimitedBatch);
+      }
+    }
+
+    const refreshedPools = await getProxyPools();
+    syncHarvestedToResidentialFiles(refreshedPools);
+    const distStats = await distributeHarvestedFairlyToProviders({
+      getProxyPools,
+      getProviderConnections,
+      updateProviderConnection,
+    }).catch(() => null);
+
+    const totalLive = refreshedPools.filter(
+      (p) => isHarvestManagedPool(p) && p.isActive !== false && p.isResidential === true && !computeSevenDayLifecycle(p).expired
+    ).length;
+
+    state.lastAdded = addedCount;
+    state.lastTested = scannedCount;
+    state.lastMessage = `7-Day Pool: ${totalLive} pure-residential live (+${addedCount} new, ${survivingManaged.length} retained, pruned ${state.lastPruned}, ${state.lastDatacenterBlocked} DC blocked, ${state.lastDeadOrRateLimited} dead/429)${distStats ? ` · ${distStats.providersCovered} providers synced` : ""}.`;
+    state.history = [
+      {
+        at: new Date().toISOString(),
+        runId,
+        added: addedCount,
+        retained: survivingManaged.length,
+        totalLive,
+        target,
+        tested: scannedCount,
+        datacenterBlocked: state.lastDatacenterBlocked,
+        pruned: state.lastPruned,
+        proxies: addedItems.slice(0, 10),
+      },
+      ...(state.history || []),
+    ].slice(0, 12);
+  } catch (err) {
+    if (addedCount === 0 && rollbackSnapshot.length > 0) {
+      await createProxyPools(rollbackSnapshot).catch(() => {});
+    }
+    state.lastMessage = `Harvest error: ${err.message}`;
+  } finally {
+    state._inCycle = false;
+    if (state.loopIntervalMinutes === 0) {
+      state.running = false;
+      saveHarvesterConfig(state);
+    }
+  }
+}
+
+export function scheduleNextLoop() {
+  const state = getHarvesterState();
+  if (state.timer) {
+    clearInterval(state.timer);
+    state.timer = null;
+  }
+  if (state.running && state.loopIntervalMinutes > 0) {
+    const ms = state.loopIntervalMinutes * 60 * 1000;
+    state.timer = setInterval(() => {
+      if (state.running) {
+        executeHarvestCycle(state.targetCount, state.maxCandidates, state.customFeeds, state.strictNoProxyFlag);
+      }
+    }, ms);
+    state.timer.unref?.();
+  }
+}
+
+export function resumeHarvesterScheduler() {
+  const state = getHarvesterState();
+  if (!readPersistedConfig()) {
+    // Enable persistent 15m 7-Day maintenance by default on boot if no explicit config was saved yet.
+    state.loopIntervalMinutes = 15;
+    state.running = true;
+    saveHarvesterConfig(state);
+  }
+  if (state.running && state.loopIntervalMinutes > 0) {
+    scheduleNextLoop();
+    const bootTimer = setTimeout(() => {
+      if (state.running && !state._inCycle) {
+        executeHarvestCycle(state.targetCount, state.maxCandidates, state.customFeeds, state.strictNoProxyFlag).catch(() => {});
+      }
+    }, 8000);
+    bootTimer.unref?.();
+  }
+}
+
+export async function runPruneCycle(strictNoProxyFlag = true) {
+  const state = getHarvesterState();
+  if (state._inCycle) {
+    return { started: false, error: "Harvest/prune cycle already in progress" };
+  }
+  state._inCycle = true;
+  state.running = true;
+  state.lastMessage = "Re-verifying 2/2 TLS + dual-ASN + 7-Day TTL and pruning dead/DC/429 proxies...";
+  (async () => {
+    try {
+      const stats = await pruneAndVerifyHarvestedPools({
+        getProxyPools,
+        updateProxyPool,
+        deleteProxyPools,
+        getProviderConnections,
+        strictNoProxyFlag: Boolean(strictNoProxyFlag),
+      });
+      state.lastPruned = stats.deleted;
+      state.lastDatacenterBlocked = stats.datacenterBlocked;
+      state.lastDeadOrRateLimited = stats.deadOrRateLimited;
+      state.lastExpiredSevenDay = stats.expiredSevenDay || 0;
+      const distStats = await distributeHarvestedFairlyToProviders({
+        getProxyPools,
+        getProviderConnections,
+        updateProviderConnection,
+      }).catch(() => null);
+      state.lastMessage = `Pruned ${stats.deleted} dead/DC/429/expired proxies · ${stats.kept} 7-Day pure-residential verified${distStats ? ` · Bound ${distStats.totalExternalConnections} conns across ${distStats.providersCovered} providers` : ""}.`;
+    } catch (err) {
+      state.lastMessage = `Prune error: ${err?.message || "Failed"}`;
+    } finally {
+      state._inCycle = false;
+      if (state.loopIntervalMinutes === 0) state.running = false;
+    }
+  })();
+  return { started: true, message: state.lastMessage };
+}
+
+export function getCooldownSummary() {
+  const map = loadCooldownMap();
+  return Object.keys(map).length;
+}

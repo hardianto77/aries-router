@@ -50,9 +50,6 @@ export const TRANSIENT_COOLDOWN_MS = 30 * 1000;
 
 // Hard cap for provider-reported rate limit cooldown (e.g. codex resets_at can be 5-6h)
 export const MAX_RATE_LIMIT_COOLDOWN_MS = 30 * 60 * 1000;
-export const OPENCODE_FALLBACK_BUDGET_MS = 100 * 1000;
-export const GENERIC_FALLBACK_BUDGET_MS = 25 * 1000;
-export const ANTIGRAVITY_FALLBACK_BUDGET_MS = 120 * 1000;
 
 // Cooldown durations (ms)
 const COOLDOWN = {
@@ -85,8 +82,14 @@ export const ERROR_RULES = [
 
   // --- Text-based rules (checked first, order = priority) ---
   // FreePI specific rules: model refusal & conversation ownership are request-scoped, not fatal to the account
-  { provider: "freepi", text: "belongs to another free-pi account", cooldownMs: 0, lock: false },
+  // Wrong account for this conversation, not a bad credential: try another account
+  // (the owner is found by elimination) without cooling anything down.
+  { provider: "freepi", text: "belongs to another free-pi account", cooldownMs: 0, lock: false, retryOther: true },
   { provider: "freepi", text: "model_requires_credits", cooldownMs: 0, lock: false },
+  // Our own admission control. A full queue or an expired wait says nothing about
+  // the account: locking it here turned a client-side backpressure signal into a
+  // 503 "provider down" plus a 2s cooldown on a perfectly healthy token. Rotate to
+  // another account (or fail as 429) and leave the account alone.
   { provider: "freepi", text: "queue_overflow", cooldownMs: 0, lock: false },
   { provider: "freepi", text: "queue_timeout", cooldownMs: 0, lock: false },
   { provider: "codex", text: "model is not supported when using codex with a chatgpt account", cooldownMs: MAX_RATE_LIMIT_COOLDOWN_MS },
@@ -138,3 +141,9 @@ export const COOLDOWN_MS = {
   transient: TRANSIENT_COOLDOWN_MS,
   requestNotAllowed: COOLDOWN.short,
 };
+
+// Fallback budgets (restored — tokenharbor multi-account rotation needs them)
+export const OPENCODE_FALLBACK_BUDGET_MS = 60 * 1000;
+export const GENERIC_FALLBACK_BUDGET_MS = 25 * 1000;
+export const MULTI_ACCOUNT_COMPAT_FALLBACK_BUDGET_MS = 60 * 1000;
+export const ANTIGRAVITY_FALLBACK_BUDGET_MS = 45 * 1000;
