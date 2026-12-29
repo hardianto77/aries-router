@@ -470,31 +470,33 @@ export class OpenCodeExecutor extends BaseExecutor {
   // out on native fetch instead of erroring here.
   async execute(args) {
     const credentials = this.prepareRequestCredentials(args);
-    const directFetch = (url, options, proxyUrl) => opencodeTlsFetch(url, {
+    const directFetch = (url, options, proxyCtx) => opencodeTlsFetch(url, {
       method: options.method,
       headers: options.headers,
       body: options.body,
-    }, { signal: options.signal, proxyUrl });
+    }, {
+      signal: options.signal,
+      // proxyAwareFetch passes the resolved proxy as the third argument (string)
+      // or as { proxyUrl } when directFetchProxy is set; opencodeTlsFetch reads `proxy`.
+      proxy: (typeof proxyCtx === "string" ? proxyCtx : proxyCtx?.proxyUrl) || options.proxyUrl || "",
+    });
     // wreq-js tunnels the proxy itself; adapters that cannot must stay on undici.
     directFetch.proxyCapable = true;
-    let activeCredentials = credentials;
-    let sessionRetries = 0;
+    const run = () => super.execute({ ...args, credentials, directFetch });
 
     // The free lane sheds load with 429 "The inference service is overloaded.
     // Please try again later." even after the request passes the TLS gate, and
-    // the OpenCode CLI retries it. Also re-mint a fresh canonical session inline
-    // up to 2 times when our own minted session hits FreeUsageLimitError/403.
+    // the OpenCode CLI retries it. Match that behaviour here: inspect a clone of
+    // the body (a stream, so never read the original), retry transient overloads
+    // with backoff, and hand back every other response untouched.
     for (let attempt = 1; ; attempt++) {
-      const result = await super.execute({ ...args, credentials: activeCredentials, directFetch });
+      const result = await run();
       const rejection = await classifyRejection(result?.response);
       if (rejection === "session") {
-        const dropped = forgetOpencodeSession(activeCredentials[SESSION_FIELD]);
-        if (dropped && sessionRetries < 2 && !args.signal?.aborted) {
-          sessionRetries += 1;
-          result.response.body?.cancel?.().catch?.(() => {});
-          activeCredentials = this.prepareRequestCredentials({ ...args, credentials: args.credentials });
-          args.log?.debug?.("SESSION", `OpenCode ${result.response.status}: rotated session inline (${sessionRetries}/2)`);
-          continue;
+        // A client-supplied native session is not ours to replace; this only
+        // drops ids we minted, so the next request starts on a fresh one.
+        if (forgetOpencodeSession(credentials[SESSION_FIELD])) {
+          args.log?.debug?.("SESSION", `OpenCode ${result.response.status}: dropped cached session, next request re-mints`);
         }
         return result;
       }

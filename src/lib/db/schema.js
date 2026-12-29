@@ -101,6 +101,16 @@ export const TABLES = {
     },
     indexes: ["CREATE INDEX IF NOT EXISTS idx_combo_name ON combos(name)"],
   },
+  thinkingCache: {
+    columns: {
+      key: "TEXT PRIMARY KEY",
+      kind: "TEXT NOT NULL",
+      expiresAt: "INTEGER NOT NULL",
+      sizeBytes: "INTEGER NOT NULL",
+      payload: "TEXT NOT NULL",
+    },
+    indexes: ["CREATE INDEX IF NOT EXISTS idx_thinking_expiry ON thinkingCache(expiresAt, sizeBytes)"],
+  },
   kv: {
     columns: {
       scope: "TEXT NOT NULL",

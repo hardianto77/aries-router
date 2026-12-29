@@ -17,15 +17,32 @@ const originalFetch = globalThis.fetch;
 const proxyDispatchers = new Map();
 const directDispatchers = new Map();
 
-// TLS cert errors must NOT be classified as stale-socket errors: treating
-// them as retryable caused proxy failures to re-loop instead of falling back.
+const TLS_CERT_ERROR_CODES = new Set([
+  "CERT_HAS_EXPIRED",
+  "CERT_NOT_YET_VALID",
+  "CERT_UNTRUSTED",
+  "DEPTH_ZERO_SELF_SIGNED_CERT",
+  "SELF_SIGNED_CERT_IN_CHAIN",
+  "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+  "ERR_TLS_CERT_ALTNAME_INVALID",
+  "HOSTNAME_MISMATCH",
+  "ERR_SSL_WRONG_VERSION_NUMBER",
+  "ERR_OSSL_X509_V_ERR",
+  "ERR_TLS_CERT_SIGNATURE_ALGORITHM_UNSUPPORTED",
+]);
+
+// Union of the 0.1.7 code list and the local proxy-health fix: a broken proxy
+// must be classified as a proxy fault (not a stale socket) whichever way the
+// upstream reports the certificate problem.
 export function isTlsCertError(error) {
-  if (!error) return false;
   const code = error?.cause?.code || error?.code || "";
-  return ["ERR_TLS_CERT_ALTNAME_INVALID", "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
-          "CERT_HAS_EXPIRED", "DEPTH_ZERO_SELF_SIGNED_CERT",
-          "SELF_SIGNED_CERT_IN_CHAIN", "ERR_INVALID_CERT", "ERR_SSL_WRONG_VERSION_NUMBER"]
-    .includes(code) || /certificate|self-signed|tls/i.test(`${error?.message || ""} ${error?.cause?.message || ""}`);
+  if (TLS_CERT_ERROR_CODES.has(code)) return true;
+  const msg = `${error?.message || ""} ${error?.cause?.message || ""}`.toLowerCase();
+  if (msg.includes("self signed") || msg.includes("self-signed") || msg.includes("unable to verify")) return true;
+  return (
+    msg.includes("certificate") &&
+    (msg.includes("expired") || msg.includes("unknown authority") || msg.includes("altname"))
+  );
 }
 
 export function isStaleSocketError(error) {
@@ -54,8 +71,8 @@ async function getOrCreateDirectAgent(key, insecure, keepAliveTimeout, keepAlive
   return agent;
 }
 
-export function getDirectDispatcher(insecure = false) {
-  const { keepAliveTimeout, keepAliveMaxTimeout } = resolveKeepAliveTimeouts();
+export function getDirectDispatcher(insecure = false, targetUrl = "") {
+  const { keepAliveTimeout, keepAliveMaxTimeout } = resolveKeepAliveTimeouts(targetUrl);
   const key = `direct::${insecure ? "insecure" : "secure"}::${keepAliveTimeout}::${keepAliveMaxTimeout}`;
   return getOrCreateDirectAgent(key, insecure, keepAliveTimeout, keepAliveMaxTimeout);
 }
@@ -331,7 +348,7 @@ function isLoopbackHost(targetUrl) {
   } catch { return false; }
 }
 
-function resolveConnectionProxyUrl(targetUrl, proxyOptions) {
+export function resolveConnectionProxyUrl(targetUrl, proxyOptions) {
   if (isLoopbackHost(targetUrl)) return null;
   const enabled = proxyOptions?.enabled === true || proxyOptions?.connectionProxyEnabled === true;
   if (!enabled) return null;
@@ -348,20 +365,53 @@ function resolveConnectionProxyUrl(targetUrl, proxyOptions) {
 /**
  * Create proxy dispatcher lazily (undici-compatible)
  */
-async function getDispatcher(proxyUrl) {
+async function getDispatcher(proxyUrl, forceFreshSocket = false, targetUrl = "") {
   const normalized = normalizeProxyUrl(proxyUrl);
   if (!normalized) return null;
 
-  if (!proxyDispatchers.has(normalized)) {
+  const { keepAliveTimeout, keepAliveMaxTimeout } = forceFreshSocket
+    ? { keepAliveTimeout: FRESH_RETRY_KEEPALIVE_TIMEOUT_MS, keepAliveMaxTimeout: FRESH_RETRY_KEEPALIVE_TIMEOUT_MS }
+    : resolveKeepAliveTimeouts(targetUrl);
+  const key = `${normalized}::${keepAliveTimeout}::${keepAliveMaxTimeout}`;
+
+  if (!proxyDispatchers.has(key)) {
     // Evict oldest entry if max size reached
     if (proxyDispatchers.size >= MEMORY_CONFIG.proxyDispatchersMaxSize) {
-      proxyDispatchers.delete(proxyDispatchers.keys().next().value);
+      const oldestKey = proxyDispatchers.keys().next().value;
+      const oldestDispatcher = proxyDispatchers.get(oldestKey);
+      proxyDispatchers.delete(oldestKey);
+      oldestDispatcher?.close?.().catch?.(() => {});
     }
-    const dispatcher = await createProxyDispatcher({ uri: normalized });
-    proxyDispatchers.set(normalized, dispatcher);
+    const dispatcher = await createProxyDispatcher({ uri: normalized, keepAliveTimeout, keepAliveMaxTimeout });
+    proxyDispatchers.set(key, dispatcher);
   }
 
-  return proxyDispatchers.get(normalized);
+  return proxyDispatchers.get(key);
+}
+
+function isBodyReplaySafe(body) {
+  return !(body && typeof body.getReader === "function" && body.locked);
+}
+
+async function fetchThroughProxyDispatcher(url, options, proxyUrl, forceFreshSocket = false, targetUrl = "") {
+  const dispatcher = await getDispatcher(proxyUrl, forceFreshSocket, targetUrl);
+  try {
+    return await originalFetch(url, { ...options, dispatcher });
+  } catch (err) {
+    if (
+      !forceFreshSocket
+      && !options.directFetch
+      && !options.signal?.aborted
+      && isBodyReplaySafe(options.body)
+      && isFreshSocketReplayEnabled()
+      && isStaleSocketError(err)
+    ) {
+      dbg("FETCH", `stale proxy tunnel socket (${err.cause?.code || err.code || err.message}), retrying on fresh proxy socket: ${url}`);
+      const freshDispatcher = await getDispatcher(proxyUrl, true, targetUrl);
+      return await originalFetch(url, { ...options, dispatcher: freshDispatcher });
+    }
+    throw err;
+  }
 }
 
 /**
@@ -418,7 +468,8 @@ async function createBypassRequest(parsedUrl, realIP, options) {
         // verification works without any extra trust store.
         servername: parsedUrl.hostname,
         path: parsedUrl.pathname + parsedUrl.search,
-        method: options.method || "POST",
+        // Match standard fetch() semantics: default method is GET when omitted.
+        method: options.method || "GET",
         headers: {
           ...rawHeaders,
           Host: parsedUrl.hostname,
@@ -504,7 +555,7 @@ async function replayFreeTierRejectionDirect(url, options, proxied, proxyOptions
   if (poolId) {
     try {
       const { quarantineProxy } = await import("@/lib/network/connectionProxy.js");
-      quarantineProxy(poolId, 10 * 60 * 1000, targetHost(url));
+      quarantineProxy(poolId, 30 * 60 * 1000);
     } catch {}
   }
 
@@ -523,40 +574,6 @@ async function replayFreeTierRejectionDirect(url, options, proxied, proxyOptions
     console.warn(`[ProxyFetch] Direct replay failed: ${directError.message}`);
     return bufferedResponse(text, proxied);
   }
-}
-
-
-let _lastWarpHealTrigger = 0;
-function triggerWarpHeal() {
-  const now = Date.now();
-  if (now - _lastWarpHealTrigger < 60000) return;
-  _lastWarpHealTrigger = now;
-  import("node:child_process")
-    .then(({ execFile }) => {
-      execFile("/bin/bash", ["/home/ubuntu/warp_rotate.sh"], { timeout: 30000 }, () => {});
-    })
-    .catch(() => {});
-}
-
-let _lastAutoHealTrigger = 0;
-function triggerDeadProxyAutoHeal(badProxyUrl, reason) {
-  if (!badProxyUrl || badProxyUrl.includes("127.0.0.1:20188")) return;
-  try {
-    proxyDispatchers.delete(badProxyUrl);
-  } catch {}
-  try {
-    import("@/lib/network/residentialProxyEngine.js")
-      .then((m) => m.markProxyUrlDead?.(badProxyUrl, 10 * 60 * 1000, reason))
-      .catch(() => {});
-  } catch {}
-  const now = Date.now();
-  if (now - _lastAutoHealTrigger < 90000) return;
-  _lastAutoHealTrigger = now;
-  import("node:child_process")
-    .then(({ execFile }) => {
-      execFile("/usr/bin/python3", ["/opt/aries-router/scripts/refresh_fresh_residential.py"], { timeout: 90000 }, () => {});
-    })
-    .catch(() => {});
 }
 
 export async function proxyAwareFetch(url, options = {}, proxyOptions = null) {
@@ -580,12 +597,27 @@ export async function proxyAwareFetch(url, options = {}, proxyOptions = null) {
   const connectionProxyUrl = resolveConnectionProxyUrl(targetUrl, proxyOptions);
   const envProxyUrl = connectionProxyUrl ? null : normalizeProxyUrl(getEnvProxyUrl(targetUrl));
   const proxyUrl = connectionProxyUrl || envProxyUrl;
+  const forceFreshSocket = proxyOptions?.forceFreshSocket === true || options?.forceFreshSocket === true;
 
   // PR #5297: Route free-tier TLS fetch through connection proxies via directFetchProxy
   if (options.directFetch) {
-    if (!proxyUrl) return await options.directFetch(url, options);
+    const directOptions = forceFreshSocket ? { ...options, forceFreshSocket } : options;
+    if (!proxyUrl) return await options.directFetch(url, directOptions);
     if (options.directFetchProxy) {
-      return await options.directFetch(url, options, { proxyUrl });
+      return await options.directFetch(url, directOptions, { proxyUrl });
+    }
+    if (options.directFetch.proxyCapable === true) {
+      try {
+        const res = await options.directFetch(url, { ...directOptions, proxyUrl }, proxyUrl);
+        const via = res?.headers?.get?.("x-9r-proxy-via");
+        dbg("PROXY", `PROXY ROUTING VERIFIED | ${targetHost(targetUrl)} | transport=adapter | proxy=${via || targetHost(proxyUrl)} | status=${res?.status}`);
+        return res;
+      } catch (err) {
+        if (proxyOptions?.strictProxy === true) {
+          throw new Error(`[ProxyFetch] Proxy required but failed (strictProxy=true): ${err.message}`);
+        }
+        throw err;
+      }
     }
   }
 
@@ -594,8 +626,7 @@ export async function proxyAwareFetch(url, options = {}, proxyOptions = null) {
     if (proxyUrl) {
       // Proxy resolves DNS externally (not affected by /etc/hosts) — use proxy directly
       try {
-        const dispatcher = await getDispatcher(proxyUrl);
-        const res = await originalFetch(url, { ...options, dispatcher });
+        const res = await fetchThroughProxyDispatcher(url, options, proxyUrl, forceFreshSocket, targetUrl);
         if (res.status === 407) {
           throw new Error("HTTP 407 Proxy Authentication Required (credentials invalid or plan expired)");
         }
@@ -619,98 +650,37 @@ export async function proxyAwareFetch(url, options = {}, proxyOptions = null) {
 
   if (proxyUrl) {
     const poolId = proxyOptions?.connectionProxyPoolId || proxyOptions?.proxyPoolId;
-    const quarantineKey = poolId || proxyUrl;
     const isOpencode = targetUrl.includes("opencode.ai");
-    const isWarpLocal = proxyUrl.includes("127.0.0.1:40000") || poolId === "warp-local-40000";
-    const isResiGw = proxyUrl.includes("127.0.0.1:20188");
-    const hostScope = targetHost(url);
     try {
-      const dispatcher = await getDispatcher(proxyUrl);
-      const res = await originalFetch(url, { ...options, dispatcher });
-      // Only HTTP 407 indicates proxy authentication rejection; HTTP 402 is an upstream API quota error (e.g. insufficient_quota).
+      const res = await fetchThroughProxyDispatcher(url, options, proxyUrl, forceFreshSocket, targetUrl);
       if (res.status === 407) {
-        if (!isWarpLocal && !isResiGw) {
-          triggerDeadProxyAutoHeal(proxyUrl, `HTTP ${res.status}`);
+        throw new Error("HTTP 407 Proxy Authentication Required (credentials invalid or plan expired)");
+      }
+      if (res.status === 524 || res.status === 502 || res.status === 504) {
+        if (poolId) {
           try {
             const { quarantineProxy } = await import("@/lib/network/connectionProxy.js");
-            quarantineProxy(quarantineKey, 15 * 60 * 1000);
+            quarantineProxy(poolId, 15 * 60 * 1000);
           } catch {}
         }
-        throw new Error(`HTTP ${res.status} Proxy authentication required`);
-      }
-      if (!isWarpLocal && !isResiGw && (res.status === 524 || res.status === 502 || res.status === 504)) {
-        triggerDeadProxyAutoHeal(proxyUrl, `HTTP ${res.status}`);
-        try {
-          const { quarantineProxy } = await import("@/lib/network/connectionProxy.js");
-          quarantineProxy(quarantineKey, 3 * 60 * 1000, hostScope);
-        } catch {}
         if (proxyOptions?.strictProxy === true || poolId || isOpencode) {
           throw new Error(`[ProxyFetch] Proxy returned HTTP ${res.status} timeout/bad gateway`);
         }
       }
       return await replayFreeTierRejectionDirect(url, options, res, proxyOptions);
     } catch (proxyError) {
-      if (options?.signal?.aborted) {
-        throw proxyError;
-      }
-      const normKey = normalizeProxyUrl(proxyUrl);
-      if (normKey && proxyDispatchers.has(normKey)) {
-        try { proxyDispatchers.get(normKey)?.close?.(); } catch {}
-        proxyDispatchers.delete(normKey);
-      }
-      if (quarantineKey && !isWarpLocal && !isResiGw) {
+      if (poolId) {
         try {
           const { quarantineProxy } = await import("@/lib/network/connectionProxy.js");
-          const ttl = /407|auth/i.test(String(proxyError?.message || "")) ? 15 * 60 * 1000 : 3 * 60 * 1000;
-          quarantineProxy(quarantineKey, ttl, hostScope);
+          quarantineProxy(poolId, 15 * 60 * 1000);
         } catch {}
       }
-      if (!isWarpLocal && !isResiGw) {
-        triggerDeadProxyAutoHeal(proxyUrl, proxyError.message);
-      }
-      if (isWarpLocal) {
-        triggerWarpHeal();
-        if (proxyOptions?.strictProxy !== true) {
-          console.warn(`[ProxyFetch] Local WARP proxy failed (${proxyError.message}), falling back to direct egress`);
-          return originalFetch(url, options);
-        }
-      }
+      // If strictProxy is enabled, fail hard so the caller can rotate!
+      // But for normal proxy pools, allow fallback to direct connection so requests aren't killed with 502.
       if (proxyOptions?.strictProxy === true) {
         throw new Error(`[ProxyFetch] Proxy required but failed: ${proxyError.message}`);
       }
-      const RESI_GATEWAY = process.env.RESI_GATEWAY_URL || "http://127.0.0.1:20188";
-      const isGwPrimary = proxyUrl.includes("127.0.0.1:20188");
-      try {
-        console.warn(`[ProxyFetch] Proxy ${proxyUrl} failed, auto-injecting fresh residential IP: ${proxyError.message}`);
-        try {
-          const { globalResidentialPool } = await import("@/lib/network/residentialProxyEngine.js");
-          globalResidentialPool.hydrateFromPoolFileIfNeeded?.();
-          if (globalResidentialPool.getEligibleNodes({ includeUnverified: false }).length > 0) {
-            return await globalResidentialPool.hedgeFetch(targetUrl, options, { sessionKey: poolId || null });
-          }
-        } catch {}
-        if (!isGwPrimary) {
-          if (!globalThis.__resiAgent) {
-            const { ProxyAgent } = await import("undici");
-            globalThis.__resiAgent = new ProxyAgent({
-              uri: RESI_GATEWAY,
-              connect: { timeout: 3500 },
-              headersTimeout: 45000,
-              bodyTimeout: 60000,
-              pipelining: 1,
-            });
-          }
-          const res = await originalFetch(url, { ...options, dispatcher: globalThis.__resiAgent });
-          return res;
-        }
-      } catch (resiError) {
-        try { globalThis.__resiAgent?.close?.(); } catch {}
-        globalThis.__resiAgent = null;
-        console.warn(`[ProxyFetch] Fresh residential inject failed: ${resiError.message}`);
-      }
-      if (isOpencode || poolId || isGwPrimary) {
-        throw new Error(`[ProxyFetch] Proxy and residential failover failed: ${proxyError.message}`);
-      }
+      console.warn(`[ProxyFetch] Proxy ${proxyUrl} failed, falling back to direct connection: ${proxyError.message}`);
       return originalFetch(url, options);
     }
   }
@@ -718,8 +688,7 @@ export async function proxyAwareFetch(url, options = {}, proxyOptions = null) {
 
   // got-scraping disabled — use native fetch with enlarged maxHeaderSize (64KB)
   // to avoid UND_ERR_HEADERS_OVERFLOW from Google / Cloudflare responses with massive Set-Cookie headers.
-  const forceFreshSocket = proxyOptions?.forceFreshSocket === true || options?.forceFreshSocket === true;
-  const dispatcher = options.dispatcher || (await (forceFreshSocket ? getFreshRetryDispatcher() : getDirectDispatcher()).catch(() => null));
+  const dispatcher = options.dispatcher || (await (forceFreshSocket ? getFreshRetryDispatcher() : getDirectDispatcher(false, url)).catch(() => null));
   try {
     return await originalFetch(url, dispatcher ? { ...options, dispatcher } : options);
   } catch (err) {
@@ -727,7 +696,7 @@ export async function proxyAwareFetch(url, options = {}, proxyOptions = null) {
       !proxyUrl
       && !forceFreshSocket
       && !options.signal?.aborted
-      && !(options?.body && typeof options.body.getReader === "function" && options.body.locked)
+      && isBodyReplaySafe(options.body)
       && isFreshSocketReplayEnabled()
       && isStaleSocketError(err)
     ) {

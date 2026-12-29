@@ -38,6 +38,7 @@ import { getProjectIdForConnection } from "open-sse/services/projectId.js";
 import { stripModelContextMarker } from "open-sse/utils/modelMarkers.js";
 import { isValidModel } from "open-sse/config/providerModels.js";
 import { resolveTokenmaxxingOrder } from "../services/tokenmaxxing.js";
+import { classifyClaudeError } from "open-sse/utils/claudeCloaking.js";
 import { quarantineProxy } from "@/lib/network/connectionProxy";
 
 
@@ -592,6 +593,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       requestedModel: requestedModel || model,
       conversationKey,
       body,
+      apiKey,
     });
 
     // All accounts unavailable
@@ -765,9 +767,17 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       return result.response;
     }
 
+    const claudeError = provider === "claude"
+      ? classifyClaudeError(result.status, result.error, result.response?.headers)
+      : null;
+    if (claudeError?.requestScoped) {
+      recordFinalFailedUsage(result.status, credentials.connectionId);
+      return result.response;
+    }
+
     // Antigravity 409/429: refresh live quota to get exact resetAt before locking
     let quotaResetMs = null;
-    let resetsAtMs = result.resetsAtMs;
+    let resetsAtMs = result.resetsAtMs || claudeError?.resetsAtMs;
     if (provider === "antigravity" && (result.status === 409 || result.status === 429)) {
       quotaResetMs = await handleAntigravityQuotaError(
         credentials.connectionId, result.status, model,
@@ -803,8 +813,9 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
     if (shouldFallback) {
       // FreePI strictly prohibits account rotation mid-conversation.
       // Do not fall back to another account if this is an existing conversation thread.
-      const isFreepi = provider === "freepi" || provider === "fp";
-      const pinMismatch = isFreepi && String(result.error || "").toLowerCase().includes("belongs to another free-pi account");
+      const isFreepi = (provider === "freepi" || provider === "fp") && credentials?.authType !== "apikey";
+      const fpErrText = typeof result.error === "string" ? result.error : JSON.stringify(result.error || "");
+      const pinMismatch = isFreepi && /belongs to another free-?pi account/i.test(fpErrText);
       if (pinMismatch) {
         healedPin = true;
         log.warn("FREEPI", `Ownership mismatch on ${credentials.connectionName || credentials.connectionId?.slice(0, 8)} — rotating to heal pin`);
@@ -828,7 +839,8 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       // corrupt history. Only a non-empty success is pinned to its account.
       const isQuotaOrCapExhausted = Number(result.status) === 402 || (Number(result.status) === 429 && /hourly_ceiling|daily_cap|insufficient_credits|rate_limit_exceeded/i.test(String(result.error || "")));
       const isAccountOrUpstreamFailure = Number(result.status) === 401 || Number(result.status) === 403 || Number(result.status) >= 500 || isQuotaOrCapExhausted;
-      if (isFreepi && conversationKey && !pinMismatch && !result.emptyStream && !isAccountOrUpstreamFailure && !(isConcurrentBusy && !isMultiTurnThread && !hasExplicitThread)) {
+      const isFirstTurnOnly = !isMultiTurnThread && !hasExplicitThread;
+      if (isFreepi && conversationKey && !pinMismatch && !result.emptyStream && !isAccountOrUpstreamFailure && !isFirstTurnOnly) {
         log.warn("FREEPI", `Prevented account rotation mid-conversation for ${credentials.connectionName || credentials.connectionId?.slice(0, 8)}`);
         recordFinalFailedUsage(result.status, credentials.connectionId);
         return result.response;

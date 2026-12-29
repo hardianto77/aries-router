@@ -6,12 +6,31 @@ import { checkFallbackError, formatRetryAfter } from "./accountFallback.js";
 import { parseModel } from "./model.js";
 import { classifyClaudeError } from "../utils/claudeCloaking.js";
 import { unavailableResponse } from "../utils/error.js";
-import { getCapabilitiesForModel } from "../providers/capabilities.js";
+import { CAPABILITY_TIER, createCapabilityRanker } from "./capacityAdapter.js";
 import { extractTextContent } from "../translator/formats/gemini.js";
+import { peekStreamForContent, reconstructStream, isNoRetryFinish } from "./emptyFailover.js";
+import {
+  getStickyComboModel,
+  setStickyComboModel,
+  clearStickyComboSession,
+  orderModelsByChoice,
+} from "./systemoneRouter.js";
 
-// Hard capabilities = input modalities; missing one drops request data (e.g. image
-// stripped). Must be prioritized. Soft (e.g. search) only degrades a feature.
-const HARD_CAPS = new Set(["vision", "pdf", "audioInput", "videoInput", "tools"]);
+// Peek a 2xx combo response for real content. Returns null for non-SSE responses
+// (leave them untouched). For SSE, returns { outcome: "content"|"empty", finishReason,
+// response } where `response` faithfully replays the original stream (head buffer +
+// live reader), so committing to a candidate never drops bytes the client should see.
+async function peekComboResponse(result) {
+  const ct = (result.headers.get("content-type") || "").toLowerCase();
+  if (!result.body || !ct.includes("text/event-stream")) return null;
+  const peeked = await peekStreamForContent(result.body);
+  const response = new Response(reconstructStream(peeked.head, peeked.reader, peeked.pendingRead), {
+    status: result.status,
+    statusText: result.statusText,
+    headers: result.headers,
+  });
+  return { outcome: peeked.outcome, finishReason: peeked.finishReason, timedOut: peeked.timedOut, response };
+}
 
 // Deep-copy the request body so translator in-place mutations (tool_use/tool_result
 // reshaping, role rewriting) don't leak across combo fallback iterations or parallel
@@ -28,7 +47,6 @@ function deepCopyBody(body) {
     ...(Array.isArray(body.input)    ? { input:    body.input.map(copyInputItem)    } : {}),
   };
 }
-
 // Prefixes used when flattening tool turns into plain prose for panel models.
 const TOOL_CALL_PREFIX = "[Called tools: ";
 const TOOL_RESULT_PREFIX = "[Tool result: ";
@@ -76,30 +94,38 @@ function flattenToolHistory(messages) {
     });
 }
 
-// Reorder combo models by capability fit. Stable; never drops a model (fallback intact).
-// Tier 0: satisfies all hard + all soft. Tier 1: all hard only. Tier 2: rest.
-export function reorderByCapabilities(models, required) {
-  if (!required || required.size === 0 || !Array.isArray(models) || models.length <= 1) return models;
-  const hard = [...required].filter((c) => HARD_CAPS.has(c));
-  const soft = [...required].filter((c) => !HARD_CAPS.has(c));
+// Stable ties preserve fallback and round-robin order.
+export function reorderByCapabilities(models, required, comboLookup = null, rank = null) {
+  if (!required?.size || !Array.isArray(models) || models.length <= 1) return models;
+  const tierOf = rank || createCapabilityRanker(required, comboLookup);
+  const reordered = models
+    .map((model) => ({ model, tier: tierOf(model) }))
+    .sort((a, b) => a.tier - b.tier)
+    .map(({ model }) => model);
+  return reordered.every((m, i) => m === models[i]) ? models : reordered;
+}
 
-  const tierOf = (m) => {
-    const slash = typeof m === "string" ? m.indexOf("/") : -1;
-    const provider = slash > 0 ? m.slice(0, slash) : "";
-    const model = slash > 0 ? m.slice(slash + 1) : m;
-    const caps = getCapabilitiesForModel(provider, model);
-    // Explicitly unsupported (supportsVision === false) is bottom tier 3
-    if (hard.some((c) => caps[c] === false)) return 3;
-    // Metadata missing/unknown (null or undefined) is tier 2 (fallback after confirmed)
-    if (!hard.every((c) => caps[c] === true)) return 2;
-    return soft.every((c) => caps[c] === true) ? 0 : 1;
+// Defer the original attempts, including their branch-specific adapter state.
+function planComboAttempts(models, run, comboLookup, rank, deferUnsupported) {
+  const attempts = models.map((model) => ({ model, run }));
+  if (!rank || !comboLookup) return attempts;
+  const split = models.findIndex((model) => rank(model) === CAPABILITY_TIER.UNSUPPORTED);
+  const capable = split < 0 ? models.length : split;
+  if (!deferUnsupported && capable < 2) return attempts;
+
+  // Nested fallbacks follow all capable siblings but precede this combo's last resorts.
+  let insertAt = capable;
+  const defer = (later) => {
+    attempts.splice(insertAt, 0, ...later);
+    insertAt += later.length;
   };
-
-  // Stable sort by tier (Array.prototype.sort is stable in modern engines).
-  return models
-    .map((m, i) => ({ m, i, t: tierOf(m) }))
-    .sort((a, b) => a.t - b.t || a.i - b.i)
-    .map((x) => x.m);
+  for (let i = 0; i < capable; i++) {
+    if (Object.hasOwn(comboLookup, models[i])) attempts[i].defer = defer;
+  }
+  if (deferUnsupported) {
+    for (let i = capable; i < attempts.length; i++) attempts[i].lastResort = true;
+  }
+  return attempts;
 }
 
 /**
@@ -279,8 +305,13 @@ export function getRotatedModels(models, comboName, strategy, stickyLimit = 1) {
  * @param {string} [comboName] - Combo name to reset; omit to clear all
  */
 export function resetComboRotation(comboName) {
-  if (comboName) comboRotationState.delete(comboName);
-  else comboRotationState.clear();
+  if (comboName) {
+    comboRotationState.delete(comboName);
+    clearStickyComboSession(comboName);
+  } else {
+    comboRotationState.clear();
+    clearStickyComboSession();
+  }
 }
 
 /**
@@ -351,173 +382,121 @@ export function isZeroContentResponse(data) {
  * @param {Function} options.handleSingleModel - Function to handle single model: (body, modelStr) => Promise<Response>
  * @param {Object} options.log - Logger object
  * @param {string} [options.comboName] - Name of the combo (for round-robin tracking)
- * @param {string} [options.comboStrategy] - Strategy: "fallback" or "round-robin"
+ * @param {string} [options.comboStrategy] - Strategy: "fallback", "round-robin", "smart", or "tokenmaxxing"
  * @param {number|string} [options.comboStickyLimit=1] - Requests per combo model before switching
+ * @param {boolean} [options.autoSwitch=true] - Capability auto-switching
+ * @param {string|null} [options.sessionId=null] - Client session identifier for prompt cache retention
+ * @param {string} [options.smartPolicy="smart"] - Policy: "smart" (adaptive >=80%), "strict" (lock 1st model), "per-turn", or "custom"
+ * @param {boolean} [options.sessionSticky=true] - Keep chosen model across session requests to retain prompt cache
+ * @param {number} [options.confidenceThreshold=0.8] - Minimum confidence required for model switch (0-1)
+ * @param {Function|null} [options.resolveSmartChoice=null] - Smart router resolver: (body, models) => Promise<{ choice, probabilities, confidence } | null>
+ * @param {Function|null} [options.resolveQuotaOrder=null] - Quota-based reorderer for tokenmaxxing
+ * @param {Object} [options.comboLookup] - Combo members by name for this request
+ * @param {Function} [options.capabilityRank] - Shared adapter and routing rank for this branch
+ * @param {Function} [options.deferUnsupported] - Queue last-resort attempts behind capable siblings
  * @returns {Promise<Response>}
  */
-function interleaveByProvider(models) {
-  if (!Array.isArray(models) || models.length <= 2) return models;
-  const buckets = new Map();
-  for (const m of models) {
-    const slash = typeof m === "string" ? m.indexOf("/") : -1;
-    const p = slash > 0 ? m.slice(0, slash) : m;
-    if (!buckets.has(p)) buckets.set(p, []);
-    buckets.get(p).push(m);
-  }
-  const out = [];
-  let progressed = true;
-  while (progressed) {
-    progressed = false;
-    for (const q of buckets.values()) {
-      if (q.length > 0) {
-        out.push(q.shift());
-        progressed = true;
-      }
-    }
-  }
-  return out;
-}
-
-async function handleParallelRaceChat({ body, models, handleSingleModel, log, comboName, strategy }) {
-  const isHedge = strategy === "hedge";
-  const maxInFlight = Math.min(3, models.length);
-  const initialLanes = isHedge ? 1 : Math.min(2, models.length);
-  const hedgeStepMs = isHedge ? 900 : 1200;
-
-  let nextIdx = 0;
-  let settledCount = 0;
-  let resolved = false;
-  let lastError = null;
-  let lastStatus = null;
-  let earliestRetryAfter = null;
-  const inFlight = new Map();
-
-  return new Promise((resolve) => {
-    let hedgeTimer = null;
-
-    const cleanup = () => {
-      if (hedgeTimer) {
-        clearInterval(hedgeTimer);
-        hedgeTimer = null;
-      }
-      for (const ac of inFlight.values()) {
-        try { ac.abort(); } catch {}
-      }
-      inFlight.clear();
-    };
-
-    const finishWithError = () => {
-      if (resolved) return;
-      resolved = true;
-      cleanup();
-      const allDisabled = lastError && lastError.toLowerCase().includes("no credentials");
-      const status = allDisabled ? 503 : (lastStatus || 503);
-      const msg = lastError || "All combo models unavailable";
-      if (earliestRetryAfter) {
-        const retryHuman = formatRetryAfter(earliestRetryAfter);
-        log.warn("COMBO", `[PARALLEL] All models failed | ${msg} (${retryHuman})`);
-        resolve(unavailableResponse(status, msg, earliestRetryAfter, retryHuman));
-        return;
-      }
-      log.warn("COMBO", `[PARALLEL] All models failed | ${msg}`);
-      resolve(new Response(
-        JSON.stringify({ error: { message: msg } }),
-        { status, headers: { "Content-Type": "application/json" } }
-      ));
-    };
-
-    const launchNext = () => {
-      if (resolved) return;
-      while (!resolved && nextIdx < models.length && inFlight.size < maxInFlight) {
-        const idx = nextIdx++;
-        const modelStr = models[idx];
-        const ac = new AbortController();
-        inFlight.set(idx, ac);
-        log.info("COMBO", `[PARALLEL] Launching lane ${idx + 1}/${models.length}: ${modelStr}`);
-
-        Promise.resolve()
-          .then(() => handleSingleModel(deepCopyBody(body), modelStr, ac.signal))
-          .then(async (result) => {
-            if (resolved) {
-              try { result?.body?.cancel?.(); } catch {}
-              return;
-            }
-            if (result && result.ok) {
-              const hasMore = idx < models.length - 1 || inFlight.size > 1;
-              const contentType = result.headers?.get?.("content-type") || "";
-              if (hasMore && contentType.includes("application/json")) {
-                try {
-                  const peekBody = await result.clone().json();
-                  if (isZeroContentResponse(peekBody)) {
-                    log.warn("COMBO", `[PARALLEL] ${modelStr} returned HTTP 200 zero content, skipping`);
-                    lastError = "Zero usable content";
-                    lastStatus = 200;
-                    throw new Error("Zero usable content");
-                  }
-                } catch (e) {
-                  if (e?.message === "Zero usable content") throw e;
-                }
-              }
-              resolved = true;
-              inFlight.delete(idx);
-              log.info("COMBO", `[PARALLEL] Winner: ${modelStr} (combo="${comboName || ""}")`);
-              cleanup();
-              resolve(result);
-              return;
-            }
-
-            let errorText = result?.statusText || "";
-            let retryAfter = null;
-            try {
-              const errorBody = await result.clone().json();
-              errorText = errorBody?.error?.message || errorBody?.error || errorBody?.message || errorText;
-              retryAfter = errorBody?.retryAfter || null;
-            } catch {}
-            if (retryAfter && (!earliestRetryAfter || new Date(retryAfter) < new Date(earliestRetryAfter))) {
-              earliestRetryAfter = retryAfter;
-            }
-            if (typeof errorText !== "string") {
-              try { errorText = JSON.stringify(errorText); } catch { errorText = String(errorText); }
-            }
-            lastError = errorText || String(result?.status || 503);
-            if (!lastStatus && result?.status) lastStatus = result.status;
-            log.warn("COMBO", `[PARALLEL] Lane ${modelStr} failed (${result?.status || "?"})`);
-            throw new Error(lastError);
-          })
-          .catch((err) => {
-            if (resolved) return;
-            if (!lastError) lastError = err?.message || String(err);
-            if (!lastStatus) lastStatus = 500;
-            inFlight.delete(idx);
-            settledCount++;
-            if (settledCount >= models.length) {
-              finishWithError();
-            } else {
-              launchNext();
-            }
-          });
-      }
-    };
-
-    for (let k = 0; k < initialLanes; k++) {
-      launchNext();
-    }
-    if (!resolved && nextIdx < models.length) {
-      hedgeTimer = setInterval(() => {
-        if (resolved || nextIdx >= models.length) {
-          if (hedgeTimer) { clearInterval(hedgeTimer); hedgeTimer = null; }
-          return;
-        }
-        launchNext();
-      }, hedgeStepMs);
-    }
-  });
-}
-
-export async function handleComboChat({ body, models, handleSingleModel, log, comboName, comboStrategy, comboStickyLimit = 1, autoSwitch = true, resolveQuotaOrder = null }) {
+export async function handleComboChat({
+  body,
+  models,
+  handleSingleModel,
+  log,
+  comboName,
+  comboStrategy,
+  comboStickyLimit = 1,
+  autoSwitch = true,
+  sessionId = null,
+  smartPolicy = "smart",
+  sessionSticky = true,
+  confidenceThreshold = 0.8,
+  resolveSmartChoice = null,
+  resolveQuotaOrder = null,
+  comboLookup = null,
+  capabilityRank = null,
+  deferUnsupported = null,
+}) {
   // Apply rotation strategy if enabled
   let rotatedModels = models;
-  if (comboStrategy === "tokenmaxxing" && typeof resolveQuotaOrder === "function") {
+  let activeStickyModel = null;
+
+  if (comboStrategy === "smart") {
+    // System One routing: pick a model per conversation and stay on it so the
+    // prompt cache stays warm, switching only when the task clearly changed.
+    const policy = (typeof smartPolicy === "string" ? smartPolicy : "smart").toLowerCase();
+    const isPerTurn = policy === "per-turn" || sessionSticky === false;
+    const isStrict = policy === "strict";
+
+    let switchThreshold = 0.8;
+    if (policy === "custom") {
+      const custom = Number(confidenceThreshold);
+      if (Number.isFinite(custom) && custom > 0) switchThreshold = custom;
+    } else if (policy === "smart-switch-70") switchThreshold = 0.7;
+    else if (policy === "smart-switch-90") switchThreshold = 0.9;
+    else if (policy.startsWith("smart-switch") || policy === "smart") {
+      const custom = Number(confidenceThreshold);
+      if (Number.isFinite(custom) && custom > 0) switchThreshold = custom;
+    }
+
+    if (!isPerTurn && sessionId) {
+      activeStickyModel = getStickyComboModel(comboName, sessionId, models);
+    }
+
+    if (activeStickyModel) {
+      const pinned = [activeStickyModel, ...models.filter((m) => m !== activeStickyModel)];
+      if (isStrict) {
+        // Strict Lock: re-use the sticky model without invoking System One (0ms, 0 tokens)
+        rotatedModels = pinned;
+        log.info("COMBO", `smart-router [strict] locked session "${sessionId}" → ${activeStickyModel}`);
+      } else if (typeof resolveSmartChoice === "function") {
+        // Smart Switch: only leave the sticky model when the task clearly changed
+        try {
+          const smartResult = await resolveSmartChoice(body, models);
+          const newChoice = smartResult?.choice;
+          const conf = typeof smartResult?.confidence === "number" ? smartResult.confidence : null;
+
+          if (newChoice && newChoice !== activeStickyModel && models.includes(newChoice) && conf !== null && conf >= switchThreshold) {
+            rotatedModels = orderModelsByChoice(models, smartResult);
+            log.info("COMBO", `smart-router [smart-switch] task changed → switched from ${activeStickyModel} to ${newChoice} (confidence: ${conf} >= ${switchThreshold})`);
+            if (sessionId) {
+              setStickyComboModel(comboName, sessionId, newChoice);
+              activeStickyModel = newChoice;
+            }
+          } else {
+            rotatedModels = pinned;
+            log.info("COMBO", `smart-router [smart-switch] retained prompt cache model "${activeStickyModel}"`);
+          }
+        } catch (err) {
+          rotatedModels = pinned;
+          log.warn("COMBO", `smart-router error, retained model "${activeStickyModel}"`, { error: err?.message || String(err) });
+        }
+      } else {
+        rotatedModels = pinned;
+      }
+    } else if (typeof resolveSmartChoice === "function") {
+      // First turn (or per-turn policy): let System One choose the starting model
+      try {
+        const smartResult = await resolveSmartChoice(body, models);
+        const conf = typeof smartResult?.confidence === "number" ? smartResult.confidence : null;
+
+        if (smartResult?.choice && models.includes(smartResult.choice)) {
+          if (switchThreshold > 0 && conf !== null && conf < switchThreshold) {
+            log.info("COMBO", `smart-router confidence (${conf}) below threshold (${switchThreshold}), fallback to order: [${models.join(", ")}]`);
+          } else {
+            rotatedModels = orderModelsByChoice(models, smartResult);
+            log.info("COMBO", `smart-router selected ${smartResult.choice} (confidence: ${conf ?? "N/A"})`);
+            if (!isPerTurn && sessionId) {
+              setStickyComboModel(comboName, sessionId, smartResult.choice);
+              activeStickyModel = smartResult.choice;
+            }
+          }
+        } else {
+          log.info("COMBO", `smart-router no decision, fallback to order: [${models.join(", ")}]`);
+        }
+      } catch (err) {
+        log.warn("COMBO", `smart-router error, fallback to order: [${models.join(", ")}]`, { error: err?.message || String(err) });
+      }
+    }
+  } else if (comboStrategy === "tokenmaxxing" && typeof resolveQuotaOrder === "function") {
     try {
       rotatedModels = await resolveQuotaOrder(models);
     } catch (err) {
@@ -527,68 +506,114 @@ export async function handleComboChat({ body, models, handleSingleModel, log, co
     rotatedModels = getRotatedModels(models, comboName, comboStrategy, comboStickyLimit);
   }
 
+  let rank = null;
   // Auto-switch: float models that satisfy the request's required capabilities to the front.
   if (autoSwitch) {
     const required = detectRequiredCapabilities(body);
     if (required.size > 0) {
-      const reordered = reorderByCapabilities(rotatedModels, required);
+      rank = capabilityRank || createCapabilityRanker(required, comboLookup);
+      const reordered = reorderByCapabilities(rotatedModels, required, comboLookup, rank);
       if (reordered[0] !== rotatedModels[0]) {
         log.info("COMBO", `auto-switch for [${[...required].join(",")}] → ${reordered[0]}`);
       }
       rotatedModels = reordered;
     }
   }
-  
-  if (comboStrategy === "parallel" || comboStrategy === "hedge") {
-    const parallelOrder = interleaveByProvider(
-      getRotatedModels(rotatedModels, `${comboName || ""}:parallel`, "round-robin", 1)
-    );
-    return handleParallelRaceChat({
-      body,
-      models: parallelOrder,
-      handleSingleModel,
-      log,
-      comboName,
-      strategy: comboStrategy,
-    });
-  }
 
   let lastError = null;
   let earliestRetryAfter = null;
   let lastStatus = null;
 
-  for (let i = 0; i < rotatedModels.length; i++) {
-    const modelStr = rotatedModels[i];
-    log.info("COMBO", `Trying model ${i + 1}/${rotatedModels.length}: ${modelStr}`);
+  const attempts = planComboAttempts(rotatedModels, handleSingleModel, comboLookup, rank, deferUnsupported);
+  for (let i = 0; i < attempts.length; i++) {
+    const { model: modelStr, run, defer, lastResort } = attempts[i];
+    // Hand off only after visiting children, so their last resorts keep depth-first order.
+    if (deferUnsupported && lastResort) {
+      deferUnsupported(attempts.slice(i));
+      break;
+    }
+    log.info("COMBO", `Trying model ${i + 1}/${attempts.length}: ${modelStr}`);
 
     try {
-      const result = await handleSingleModel(
-        deepCopyBody(body),
-        modelStr
-      );
-      
-      // Success (2xx) - return response unless empty/zero-content on a non-final seat
+      const cloned = deepCopyBody(body);
+      const result = defer ? await run(cloned, modelStr, defer) : await run(cloned, modelStr);
+
+      // Success (2xx) — necessary but NOT sufficient: a Gemini abort (e.g.
+      // MALFORMED_FUNCTION_CALL) still returns 200 and streams zero content, which
+      // would reach the client as a successful empty answer with no failover. Peek
+      // the stream for real content before committing to this candidate.
       if (result.ok) {
-        const isLastModel = i === rotatedModels.length - 1;
-        if (!isLastModel) {
-          const contentType = result.headers?.get?.("content-type") || "";
-          if (contentType.includes("application/json")) {
-            try {
-              const peekBody = await result.clone().json();
-              if (isZeroContentResponse(peekBody)) {
-                log.warn("COMBO", `Model ${modelStr} returned HTTP 200 with zero usable content, falling back to next model`);
-                lastError = "Zero usable content";
-                lastStatus = 200;
-                continue;
-              }
-            } catch {
-              // Ignore JSON parse errors
-            }
-          }
+        let peeked = null;
+        try {
+          peeked = await peekComboResponse(result);
+        } catch (peekErr) {
+          // The body is locked by the peek's reader; returning `result` would hand the
+          // client an unreadable body. Degrade to a clean, valid empty SSE stream.
+          log.warn("COMBO", `empty-peek error on ${modelStr}, returning empty SSE: ${peekErr?.message || peekErr}`);
+          return new Response("data: [DONE]\n\n", {
+            status: 200,
+            headers: { "Content-Type": "text/event-stream" },
+          });
         }
 
-        log.info("COMBO", `Model ${modelStr} succeeded`);
-        return result;
+        if (!peeked) {
+          // Non-streaming (or non-SSE) response — not this peek's job. The zero-content
+          // JSON check still applies on a non-final seat.
+          const isLastModel = i === attempts.length - 1;
+          if (!isLastModel) {
+            const contentType = result.headers?.get?.("content-type") || "";
+            if (contentType.includes("application/json")) {
+              try {
+                const peekBody = await result.clone().json();
+                if (isZeroContentResponse(peekBody)) {
+                  log.warn("COMBO", `Model ${modelStr} returned HTTP 200 with zero usable content, falling back to next model`);
+                  if (comboStrategy === "smart" && sessionId && modelStr === activeStickyModel) {
+                    clearStickyComboSession(comboName, sessionId);
+                  }
+                  lastError = "Zero usable content";
+                  // A deferred fallback still needs a failure signal at the parent boundary.
+                  lastStatus = deferUnsupported ? 502 : 200;
+                  continue;
+                }
+              } catch {
+                // Ignore JSON parse errors
+              }
+            }
+          }
+
+          log.info("COMBO", `Model ${modelStr} succeeded`);
+          return result;
+        }
+
+        if (peeked.outcome === "content") {
+          log.info("COMBO", `Model ${modelStr} succeeded${peeked.timedOut ? " (peek deadline; committed)" : ""}`);
+          return peeked.response;
+        }
+
+        // Empty generation. Fall through to the next candidate unless this is a legitimately
+        // empty class (content filter) or the last candidate — in which case return the
+        // (empty) response as-is, preserving prior behaviour rather than manufacturing a 5xx.
+        const reasonLabel = peeked.finishReason || "no-content";
+        const isLast = i === attempts.length - 1;
+        if (isNoRetryFinish(peeked.finishReason) || isLast) {
+          log.warn("COMBO", `Model ${modelStr} returned empty (${reasonLabel}) — ${isNoRetryFinish(peeked.finishReason) ? "no-retry class" : "last candidate"}, returning as-is`);
+          return peeked.response;
+        }
+
+        log.warn("COMBO", `Model ${modelStr} returned empty (${reasonLabel}) — falling through to next candidate`);
+        if (comboStrategy === "smart" && sessionId && modelStr === activeStickyModel) {
+          clearStickyComboSession(comboName, sessionId);
+        }
+        // Drain/close the discarded stream in the background so its usage logging still runs.
+        peeked.response.body?.cancel?.().catch(() => {});
+        lastError = `empty generation (${reasonLabel})`;
+        lastStatus = 502;
+        continue;
+      }
+
+      // If the model that failed was the session-sticky model, clear it so next turns re-evaluate
+      if (comboStrategy === "smart" && sessionId && modelStr === activeStickyModel) {
+        clearStickyComboSession(comboName, sessionId);
       }
 
       // Extract error info from response
@@ -636,9 +661,10 @@ export async function handleComboChat({ body, models, handleSingleModel, log, co
         return result;
       }
 
-      // Only pause transiently when on the last fallback candidate; if more backups exist, failover immediately
-      const hasMoreModels = i < rotatedModels.length - 1;
-      if (!hasMoreModels && cooldownMs && cooldownMs > 0 && cooldownMs <= 5000 &&
+      // For transient errors (503/502/504), wait for cooldown before falling through
+      // so a briefly-overloaded provider gets a chance to recover rather than being
+      // skipped immediately (fixes: combo falls through on transient 503)
+      if (cooldownMs && cooldownMs > 0 && cooldownMs <= 5000 &&
           (result.status === 503 || result.status === 502 || result.status === 504)) {
         log.info("COMBO", `Model ${modelStr} transient ${result.status}, waiting ${cooldownMs}ms before next`);
         await new Promise(r => setTimeout(r, cooldownMs));

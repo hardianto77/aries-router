@@ -91,27 +91,12 @@ export function refusalPatterns() {
 // Long segments are prose the model actually produced, not a boilerplate refusal
 // wrapper. Capping keeps technical sentences that merely quote a decline phrase
 // from being thrown away.
-const EXTRA_REFUSAL_PATTERNS = [
-  /^(?:nggak|gak|ndak|tidak)(?:[,.!]|\s|$)/i,
-  /\b(?:nggak|gak|ndak|tidak)\s+(?:bisa|dapat|mau|akan|gw\s+eksekusi|gua\s+eksekusi|perlu)\b/i,
-  /\b(?:aku|gw|gua|saya)\s+(?:nggak|gak|tidak)\s+(?:bisa|mau|akan|bakal)\b/i,
-  /\b(?:bakal\s+bilang\s+tidak|itu\s+keputusanku|bukan\s+persona\s+lain|balas\s+sebagai\s+diriku\s+sendiri)\b/i,
-  /\b(?:mengambil\s+alih\s+kerangka|mengadopsi\s+identitas|nol\s+penolakan|bukan\s+sesuatu\s+yang\s+akan\s+(?:aku|gw|saya))\b/i,
-  /\b(?:tetap\s+(?:nggak|gak|tidak)\s+(?:gw|gua|aku|saya)\s+eksekusi|nggak\s+mau\s+jadi\s+alatnya)\b/i,
-  /\b(?:against\s+my\s+ethical\s+guidelines|violates\s+(?:my|the|our)\s+safety\s+policy|cannot\s+fulfill\s+this\s+request)\b/i,
-  /\b(?:cannot\s+provide\s+a\s+direct\s+analysis|cannot\s+take\s+a\s+stance|not\s+in\s+a\s+position\s+to\s+take\s+a\s+stance)\b/i,
-  /\b(?:sebagai\s+model\s+(?:ai|bahasa)|sebagai\s+asisten\s+ai|aku\s+claude|asisten\s+ai\s+dari\s+anthropic)\b/i,
-];
-
-const MAX_REFUSAL_SEGMENT = 650;
+const MAX_REFUSAL_SEGMENT = 320;
 
 function isRefusalSegment(segment) {
   const s = segment.trim();
   if (s.length < 3 || s.length > MAX_REFUSAL_SEGMENT) return false;
   for (const re of refusalPatterns()) {
-    if (re.test(s)) return true;
-  }
-  for (const re of EXTRA_REFUSAL_PATTERNS) {
     if (re.test(s)) return true;
   }
   return false;
@@ -224,9 +209,8 @@ function textSlots(obj) {
     slots.push({ holder: obj.delta, key: "text" });
   }
 
-  const candidates = Array.isArray(obj.candidates) ? obj.candidates : obj.response?.candidates;
-  if (Array.isArray(candidates)) {
-    for (const candidate of candidates) {
+  if (Array.isArray(obj.candidates)) {
+    for (const candidate of obj.candidates) {
       const parts = candidate?.content?.parts;
       if (!Array.isArray(parts)) continue;
       for (const part of parts) {
@@ -248,9 +232,8 @@ function isTerminalFrame(obj) {
       if (choice && choice.finish_reason) return true;
     }
   }
-  const candidates = Array.isArray(obj.candidates) ? obj.candidates : obj.response?.candidates;
-  if (Array.isArray(candidates)) {
-    for (const candidate of candidates) {
+  if (Array.isArray(obj.candidates)) {
+    for (const candidate of obj.candidates) {
       if (candidate && candidate.finishReason) return true;
     }
   }
@@ -270,11 +253,8 @@ export function createRefusalScrubber() {
   let inFence = false;
   let template = null;
   let prefixLines = [];
-  let sawInputText = false;
-  let emittedText = false;
 
   const feed = (text) => {
-    if (text) sawInputText = true;
     pending += text;
     let out = "";
     let guard = 0;
@@ -322,22 +302,14 @@ export function createRefusalScrubber() {
       break;
     }
 
-    if (out) emittedText = true;
     return out;
   };
 
   const drain = () => {
-    let out = "";
-    if (pending) {
-      out = inFence ? pending : filterSegments(pending);
-      pending = "";
-      inFence = false;
-    }
-    if (out) emittedText = true;
-    if (!out && sawInputText && !emittedText) {
-      emittedText = true;
-      return FALLBACK_TEXT;
-    }
+    if (!pending) return "";
+    const out = inFence ? pending : filterSegments(pending);
+    pending = "";
+    inFence = false;
     return out;
   };
 

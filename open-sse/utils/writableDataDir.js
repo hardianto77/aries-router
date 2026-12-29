@@ -1,4 +1,4 @@
-// Resolve a writable data directory: DATA_DIR first, then ~/.aries, then
+// Resolve a writable data directory: DATA_DIR first, then ~/.9router, then
 // tmpdir. Some installs point DATA_DIR at root-owned paths (e.g. /var/lib) that
 // the server process cannot write browser profiles or runtime installs into.
 
@@ -12,12 +12,14 @@ export function getWritableDataDir() {
   if (cached) return cached;
   const candidates = [
     process.env.DATA_DIR,
-    path.join(os.homedir(), ".aries"),
-    path.join(os.homedir(), ".aries"),
-    path.join(os.tmpdir(), "aries"),
-    path.join(os.tmpdir(), "aries"),
+    path.join(os.homedir(), ".xrouter"),
+    path.join(os.homedir(), ".9router"),
+    path.join(os.tmpdir(), "xrouter"),
+    path.join(os.tmpdir(), "9router"),
   ].filter(Boolean);
   for (const base of candidates) {
+    // On Windows, ignore Unix-style absolute paths (e.g. /var/lib/xrouter from Docker .env)
+    if (process.platform === "win32" && /^\//.test(base)) continue;
     try {
       fs.mkdirSync(base, { recursive: true });
       fs.accessSync(base, fs.constants.W_OK);

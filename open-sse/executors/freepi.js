@@ -356,22 +356,20 @@ async function attachAdTurn(cleanToken, sessionId, body, proxyOptions) {
       imp.imp_fired = true;
       proxyAwareFetch(ad.imp_url, { method: "GET", signal: AbortSignal.timeout(4000) }, proxyOptions).catch(() => {});
     }
-    try {
-      await proxyAwareFetch(
-        "https://api.freepi.ai/ads/impression",
-        {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${cleanToken}`,
-            "Content-Type": "application/json",
-            "x-session-id": sessionId,
-          },
-          body: JSON.stringify(imp),
-          signal: AbortSignal.timeout(5000),
+    proxyAwareFetch(
+      "https://api.freepi.ai/ads/impression",
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${cleanToken}`,
+          "Content-Type": "application/json",
+          "x-session-id": sessionId,
         },
-        proxyOptions
-      );
-    } catch { /* the token is still worth trying on the chat call */ }
+        body: JSON.stringify(imp),
+        signal: AbortSignal.timeout(5000),
+      },
+      proxyOptions
+    ).catch(() => { /* non-blocking: token already received */ });
   } catch {
     counters.adsFailures += 1;
   }

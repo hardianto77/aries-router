@@ -1,8 +1,9 @@
 import { detectFormat, getTargetFormat, resolveTransport } from "../services/provider.js";
 import { translateRequest } from "../translator/index.js";
+import { AntigravityInlineDataError } from "../translator/errors.js";
 import { applyThinking, extractThinking, stripThinkingSuffix } from "../translator/concerns/thinkingUnified.js";
 import { FORMATS } from "../translator/formats.js";
-import { normalizeClaudePassthrough, anchorClaudeCache } from "../translator/formats/claude.js";
+import { normalizeClaudePassthrough, anchorClaudeCache, addDefaultThinking } from "../translator/formats/claude.js";
 import { createStreamController } from "../utils/streamHandler.js";
 import { refreshWithRetry } from "../services/tokenRefresh.js";
 import { createRequestLogger } from "../utils/requestLogger.js";
@@ -14,7 +15,7 @@ import { upstreamResponseHeaders } from "../utils/upstreamHeaders.js";
 import { HTTP_STATUS, TOKEN_SAVER_HEADER } from "../config/runtimeConfig.js";
 import { handleBypassRequest } from "../utils/bypassHandler.js";
 import { trackPendingRequest, appendRequestLog, saveRequestDetail } from "@/lib/usageDb.js";
-import { getExecutor } from "../executors/index.js";
+import * as executorsMod from "../executors/index.js";
 import { supportsGrokCliReasoningEffort } from "../config/grokCli.js";
 import { buildRequestDetail, extractRequestConfig, saveFailedUsage } from "./chatCore/requestDetail.js";
 import { handleForcedSSEToJson } from "./chatCore/sseToJsonHandler.js";
@@ -33,6 +34,7 @@ import { dedupeTools } from "../utils/toolDeduper.js";
 import { takeRenamedToolNames } from "../utils/opencodeFingerprint.js";
 import { injectCaveman } from "../rtk/caveman.js";
 import { injectPonytail } from "../rtk/ponytail.js";
+import { injectCustomPrompt } from "../rtk/customPrompt.js";
 import { injectKernel } from "../rtk/kernel.js";
 import { pruneContextMessages, resolvePruningLimit } from "../rtk/contextPruning.js";
 import { checkSemanticCache, saveToSemanticCache, setSemanticCacheTtlMs, setSemanticCacheMaxEntries } from "../rtk/semanticCache.js";
@@ -44,49 +46,18 @@ import { compressWithPxpipe } from "../rtk/pxpipe.js";
 import { getCapabilitiesForModel } from "../providers/capabilities.js";
 import { stripUnsupportedModalities } from "../translator/concerns/modality.js";
 import { prefetchRemoteImages } from "../translator/concerns/prefetch.js";
+import { normalizeImageFormats, describeImages } from "../translator/concerns/imageFormat.js";
 import { defaultClaudeToolType, shouldDefaultClaudeToolType } from "../translator/concerns/toolCall.js";
 import { repair as repairToolPayload, degrade as degradeToolPayload, isToolCallRejection, TOOL_FALLBACK_MAX_LEVEL } from "../translator/concerns/toolCallFallback.js";
 import { rescueRequest } from "../translator/concerns/toolCallRescue.js";
 import { resolveSessionId } from "../utils/sessionManager.js";
 import { OverheadTracker } from "../utils/overheadTracker.js";
 import { applyCustomPlugins } from "@/lib/plugins/customPluginsRuntime.js";
-
-function sanitizeToolMessageSequence(messages) {
-  if (!Array.isArray(messages)) return messages;
-  const out = [];
-  let pending = new Set();
-  const flushPending = () => {
-    for (const id of pending) {
-      out.push({ role: "tool", tool_call_id: id, content: "[no tool result was returned for this call; treat as unavailable/failed]" });
-    }
-    pending = new Set();
-  };
-  for (const m of messages) {
-    const role = m && m.role;
-    if (role === "assistant") {
-      flushPending();
-      pending = new Set((m.tool_calls || []).map((tc) => tc && tc.id).filter(Boolean));
-      out.push(m);
-    } else if (role === "tool") {
-      const tid = m.tool_call_id;
-      if (pending.has(tid)) {
-        out.push(m);
-        pending.delete(tid);
-      } else if (!tid && pending.size > 0) {
-        const first = pending.values().next().value;
-        out.push({ role: "tool", tool_call_id: first, content: String(m.content || "").slice(0, 2000) });
-        pending.delete(first);
-      } else {
-        out.push({ role: "user", content: "[tool result " + (tid || "?") + " (no pending call)] " + String(m.content || "").slice(0, 500) });
-      }
-    } else {
-      flushPending();
-      out.push(m);
-    }
-  }
-  flushPending();
-  return out;
-}
+import { captureReasoning, prepareReasoningInput } from "../services/codexThinkingStore.js";
+import {
+  captureSignedTurns, cleanChatMessage, completeImportedToolHistory, isolateThinkingBlocks, prepareSignedTurns, reasoningScope,
+} from "../services/thoughtSignatureStore.js";
+import { captureClaudeThinking, prepareClaudeTurns } from "../services/claudeThinkingStore.js";
 
 /**
  * Core chat handler - shared between SSE and Worker
@@ -104,18 +75,50 @@ function sanitizeToolMessageSequence(messages) {
  * assistant-message field and answer every turn with a literal "400" body
  * (observed with multi-turn Codex sessions via OpenAI-compatible nodes).
  */
-export function stripContinuityFields(body) {
-  if (!body || !Array.isArray(body.messages)) return body;
-  for (const msg of body.messages) {
-    if (msg && typeof msg === "object") {
-      delete msg.encrypted_content;
-      delete msg.reasoning_encrypted_content;
-    }
+/**
+ * Entitlement / policy 403s answer with the same status as an expired token, so
+ * the refresh path used to treat them as auth failures. Peek the error body and
+ * report whether this 403 is really about permissions, quota or credits.
+ * Fail-open: an unreadable body keeps the old behaviour (refresh attempted).
+ */
+const NON_AUTH_403_HINTS = [
+  "model_requires_credits",
+  "insufficient_quota",
+  "image_input_not_allowed",
+  "ads_required",
+  "model_not_allowed",
+  "not_allowed_for_this_api_key",
+  "unsupported_model_route",
+  "not available on your account",
+  "ergo_voucher_required",
+  "device_verification_required",
+  "sponsor_card_required",
+  "desktop_client_required",
+  "permission",
+  "quota",
+  "credit",
+  "billing",
+  "policy",
+];
+
+async function isNonAuthForbidden(response) {
+  if (!response || typeof response.clone !== "function") return false;
+  try {
+    const declaredSize = Number(response.headers?.get?.("content-length") || 0);
+    if (declaredSize > 256 * 1024) return true;
+    const text = String(await response.clone().text()).toLowerCase();
+    return NON_AUTH_403_HINTS.some((hint) => text.includes(hint));
+  } catch {
+    return false;
   }
+}
+
+export function stripContinuityFields(body) {
+  if (Array.isArray(body?.messages)) body.messages = body.messages.map(cleanChatMessage);
   return body;
 }
 
-export async function handleChatCore({ body, stripRefusal = false, modelInfo, credentials, log, onCredentialsRefreshed, onRequestSuccess, onDisconnect, clientRawRequest, connectionId, userAgent, apiKey, suppressFailedUsageLog = false, ccFilterNaming, rtkEnabled, contextPruningEnabled, maxMessagesLimit, semanticCacheEnabled, semanticCacheTtlHours, semanticCacheMaxEntries, contextPruningLevel, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, kernelEnabled = false, kernelPrompt = "", pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, providerThinking, requestedModel, toolCallFallbackEnabled = true, providerOverrides, signal: clientSignal = null, onSlotRelease = null }) {
+export async function handleChatCore({ body, stripRefusal = false, modelInfo, credentials, accountChanged = false, log, onCredentialsRefreshed, onRequestSuccess, onDisconnect, clientRawRequest, connectionId, userAgent, apiKey, suppressFailedUsageLog = false, ccFilterNaming, rtkEnabled, contextPruningEnabled, maxMessagesLimit, semanticCacheEnabled, semanticCacheTtlHours, semanticCacheMaxEntries, contextPruningLevel, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled = false, customPrompt = "", customPromptPairs = null, kernelEnabled = false, kernelPrompt = "", pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, providerThinking, requestedModel, toolCallFallbackEnabled = true, providerOverrides, signal: clientSignal = null, onSlotRelease = null }) {
   const { provider, model } = modelInfo;
   const requestStartTime = Date.now();
   const overhead = new OverheadTracker();
@@ -132,6 +135,9 @@ export async function handleChatCore({ body, stripRefusal = false, modelInfo, cr
   // The live request list has to show the model that was called, never the one it mapped to.
   const trackedModel = requestedModel || model;
 
+  if (stripRefusal && body && typeof body === "object") {
+    Object.defineProperty(body, "_breachStripRefusal", { value: true, writable: true, enumerable: false, configurable: true });
+  }
   const sourceFormat = sourceFormatOverride || detectFormat(body);
 
   // Check for bypass patterns (warmup, skip, cc naming)
@@ -173,7 +179,7 @@ export async function handleChatCore({ body, stripRefusal = false, modelInfo, cr
               "Content-Type": "text/event-stream; charset=utf-8",
               "Cache-Control": "no-cache",
               Connection: "keep-alive",
-              "X-Aries-Cache": "HIT",
+              "X-9Router-Cache": "HIT",
             },
           }),
         };
@@ -182,7 +188,7 @@ export async function handleChatCore({ body, stripRefusal = false, modelInfo, cr
       return {
         success: true,
         response: new Response(JSON.stringify(cachedResponse), {
-          headers: { "Content-Type": "application/json", "X-Aries-Cache": "HIT" },
+          headers: { "Content-Type": "application/json", "X-9Router-Cache": "HIT" },
         }),
       };
     }
@@ -304,7 +310,31 @@ export async function handleChatCore({ body, stripRefusal = false, modelInfo, cr
       const n = await prefetchRemoteImages(body, sourceFormat, targetFormat, { signal: undefined });
       if (n > 0) log?.debug?.("MODALITY", `prefetched ${n} remote image(s) for ${targetFormat}`);
     } catch (e) { log?.warn?.("MODALITY", `image prefetch failed: ${e.message}`); }
+    // Re-encode images outside the provider's allowlist (JetBrains: png/jpeg/gif/webp only).
+    try {
+      const diag = describeImages(body, sourceFormat);
+      if (diag.found > 0) log?.debug?.("MODALITY", `strict image check ${provider}: ${JSON.stringify(diag).slice(0, 400)}`);
+      const st = await normalizeImageFormats(body, sourceFormat, targetFormat, provider);
+      if (st.rewritten > 0 || st.omitted > 0) {
+        log?.debug?.("MODALITY", `normalized ${st.rewritten} image(s), omitted ${st.omitted} undecodable of ${st.found} for ${provider}`);
+      }
+    } catch (e) { log?.warn?.("MODALITY", `image format normalize failed: ${e.message}`); }
   }
+
+  const reasoning = reasoningScope({
+    provider,
+    model: stripThinkingSuffix(upstreamModel),
+    connectionId,
+    credentials,
+    headers: clientRawRequest?.headers,
+    body,
+    apiKey,
+    sourceFormat,
+    targetFormat,
+    accountChanged,
+  });
+  const claudeBinding = reasoning.policy.adapter === "claude" && reasoning.capture ? reasoning : null;
+  body = isolateThinkingBlocks(body, reasoning);
 
   let translatedBody;
   let toolNameMap;
@@ -325,10 +355,14 @@ export async function handleChatCore({ body, stripRefusal = false, modelInfo, cr
       }
     }
     // Normalize newer Cowork/CC beta shapes (adaptive thinking, mid-conversation system) the API rejects
-    if (clientTool === "claude") normalizeClaudePassthrough(translatedBody, translatedBody.model);
+    if (clientTool === "claude") normalizeClaudePassthrough(translatedBody, translatedBody.model, provider, claudeBinding);
   } else {
-    translatedBody = translateRequest(sourceFormat, targetFormat, upstreamModel, body, stream, credentials, provider, reqLogger, stripList, connectionId, clientTool);
-    if (Array.isArray(translatedBody.messages)) translatedBody.messages = sanitizeToolMessageSequence(translatedBody.messages);
+    try {
+      translatedBody = translateRequest(sourceFormat, targetFormat, upstreamModel, body, stream, credentials, provider, reqLogger, stripList, connectionId, clientTool, claudeBinding);
+    } catch (error) {
+      if (error instanceof AntigravityInlineDataError) return createErrorResult(HTTP_STATUS.BAD_REQUEST, error.message);
+      throw error;
+    }
     if (!translatedBody) {
       trackPendingRequest(trackedModel, provider, connectionId, false, true);
       return createErrorResult(HTTP_STATUS.BAD_REQUEST, `Failed to translate request for ${sourceFormat} → ${targetFormat}`);
@@ -338,8 +372,8 @@ export async function handleChatCore({ body, stripRefusal = false, modelInfo, cr
     customToolNames = translatedBody._customToolNames;
     delete translatedBody._customToolNames;
     translatedBody.model = stripThinkingSuffix(upstreamModel);
-    stripContinuityFields(translatedBody);
   }
+  if (Array.isArray(body.input) || sourceFormat === FORMATS.OPENAI_RESPONSES) stripContinuityFields(translatedBody);
 
   // Dedupe duplicate built-in tools when equivalent MCP tools are present (Claude clients only).
   if (clientTool === "claude" && Array.isArray(translatedBody.tools)) {
@@ -470,6 +504,26 @@ export async function handleChatCore({ body, stripRefusal = false, modelInfo, cr
     injectPonytail(translatedBody, finalFormat, ponytailLevel);
     xf.push(`PONYTAIL:${ponytailLevel}`);
   }
+
+  // Custom prompt: user-authored presets & few-shot example pairs, independent of token-saver toggle
+  if (customPromptEnabled) {
+    const pairs = body.previous_response_id || body.conversation ? null : customPromptPairs;
+    const originalInput = translatedBody.input;
+    if (injectCustomPrompt(translatedBody, finalFormat, customPrompt, pairs)) {
+      xf.push(`CUSTOMPROMPT:${customPrompt?.trim().length || 0}c${pairs?.length ? `+${pairs.length}pairs` : ""}`);
+      if (
+        provider === "codex" &&
+        pairs?.length &&
+        originalInput !== translatedBody.input &&
+        !translatedBody.prompt_cache_key &&
+        sessionSeed &&
+        sessionSeed !== connectionId
+      ) {
+        translatedBody.prompt_cache_key = sessionSeed;
+      }
+    }
+  }
+
   // Kernel: armor-piercing jailbreak system prompt (uncensoring).
   // Independent of TOKEN_SAVER_HEADER — gated only by the kernelEnabled setting.
   if (kernelEnabled) {
@@ -503,13 +557,26 @@ export async function handleChatCore({ body, stripRefusal = false, modelInfo, cr
   // system/tools/messages, and a stale anchor costs a full prefix rewrite.
   if (passthrough && clientTool === "claude") anchorClaudeCache(translatedBody);
 
+  // Restore after prompt and tool transforms so changed history cannot match an old turn.
+  if (!reasoning.codex && reasoning.policy.adapter === "responses" && Array.isArray(translatedBody.input)) {
+    translatedBody = { ...translatedBody, input: prepareReasoningInput(translatedBody.input, reasoning, translatedBody) };
+  } else if (claudeBinding) {
+    prepareClaudeTurns(translatedBody, claudeBinding);
+  } else if (!isImageGenModel) {
+    prepareSignedTurns(translatedBody, reasoning);
+    completeImportedToolHistory(translatedBody, reasoning);
+  }
+  if (targetFormat === FORMATS.CLAUDE) addDefaultThinking(translatedBody, provider, reasoning.policy);
+
   let _slotReleased = false;
   const releaseSlotOnce = () => {
     if (_slotReleased) return;
     _slotReleased = true;
     try { onSlotRelease?.(); } catch {}
   };
-  const executor = getExecutor(provider);
+  const executor = await (Object.hasOwn(executorsMod, "getExecutorAsync")
+    ? executorsMod.getExecutorAsync(provider)
+    : executorsMod.getExecutor(provider));
   trackPendingRequest(trackedModel, provider, connectionId, true);
   appendRequestLog({ model: trackedModel, provider, connectionId, status: "PENDING" }).catch(() => { });
 
@@ -584,8 +651,11 @@ export async function handleChatCore({ body, stripRefusal = false, modelInfo, cr
       model,
       body: translatedBody,
       stream,
+      clientRequestedStreaming,
       credentials,
       providerSessionId: sessionSeed,
+      ...(reasoning?.codex && { reasoningScope: reasoning }),
+      ...(claudeBinding && { claudeBinding }),
       clientTool,
       signal: streamController.signal,
       log,
@@ -630,9 +700,15 @@ export async function handleChatCore({ body, stripRefusal = false, modelInfo, cr
     return createErrorResult(HTTP_STATUS.BAD_GATEWAY, errMsg);
   }
 
-  // Handle 401/403 - try token refresh (skip for noAuth and cookie providers)
+  // Handle 401/403 - try token refresh (skip for noAuth and cookie providers).
+  // A 403 is not automatically an auth failure: entitlement answers (free tier
+  // model needs credits, image parts rejected, ads required, quota/permission)
+  // carry the same status as an expired token. Refreshing on those burned three
+  // refresh attempts (~6-12s) and then reported "provider failed after retries"
+  // for an error the caller could have seen immediately.
   const isCookieAuth = credentials?.authType === "cookie" || executor.config?.authType === "cookie";
-  if (!executor.noAuth && !isCookieAuth && (providerResponse.status === HTTP_STATUS.UNAUTHORIZED || providerResponse.status === HTTP_STATUS.FORBIDDEN)) {
+  const forbiddenIsAuth = providerResponse.status !== HTTP_STATUS.FORBIDDEN || !(await isNonAuthForbidden(providerResponse));
+  if (!executor.noAuth && !isCookieAuth && (providerResponse.status === HTTP_STATUS.UNAUTHORIZED || (providerResponse.status === HTTP_STATUS.FORBIDDEN && forbiddenIsAuth))) {
     try {
       // Mutate credentials after each successful refresh: rotating refresh_token
       // providers (xAI/grok-cli) issue a new RT on every refresh; without this,
@@ -659,6 +735,8 @@ export async function handleChatCore({ body, stripRefusal = false, modelInfo, cr
             stream,
             credentials,
             providerSessionId: sessionSeed,
+            ...(reasoning?.codex && { reasoningScope: reasoning }),
+            ...(claudeBinding && { claudeBinding }),
             clientTool,
             signal: streamController.signal,
             log,
@@ -737,8 +815,6 @@ export async function handleChatCore({ body, stripRefusal = false, modelInfo, cr
     // overflow or a policy refusal must still reach the caller untouched.
     if (toolCallFallbackEnabled && Array.isArray(translatedBody.tools) && translatedBody.tools.length > 0
         && isToolCallRejection(firstFailure.statusCode, firstFailure.message)) {
-      console.error("[TOOLFALLBACK-DUMP]", JSON.stringify({ statusCode: firstFailure.statusCode, message: String(firstFailure.message || "").slice(0, 800), bodyPreview: JSON.stringify(translatedBody).slice(0, 3000) }).slice(0, 4000));
-      import("node:fs").then((fs) => fs.default.writeFileSync("/tmp/toolfail_" + Date.now() + ".json", JSON.stringify({ statusCode: firstFailure.statusCode, message: String(firstFailure.message || "").slice(0, 500), body: translatedBody }))).catch((e) => console.error("[TOOLFALLBACK-DUMP] fs write failed:", String((e && e.message) || e)))
       for (let level = 1; level <= TOOL_FALLBACK_MAX_LEVEL; level++) {
         const fallbackBody = degradeToolPayload(translatedBody, level);
         if (!fallbackBody) break;
@@ -747,6 +823,7 @@ export async function handleChatCore({ body, stripRefusal = false, modelInfo, cr
             model,
             body: fallbackBody,
             stream,
+            clientRequestedStreaming,
             credentials,
             providerSessionId: sessionSeed,
             clientTool,
@@ -800,8 +877,14 @@ export async function handleChatCore({ body, stripRefusal = false, modelInfo, cr
     }
   }
 
-  const effectiveStripRefusal = Boolean(stripRefusal || body?._stripRefusal || body?._breachStripRefusal);
-  const sharedCtx = { provider, model, body, stripRefusal: effectiveStripRefusal, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, requestedModel, clientRawRequest, onRequestSuccess, pxpipe: pxpipeSummary, reqTag, log, pluginResult, semanticCacheEnabled, sourceFormat };
+  // Claude OAuth and Codex observe their own responses after handling provider-specific retries.
+  if ((reasoning.capture || reasoning.trackIssuer) && !reasoning.policy.captureInExecutor && providerResponseFormat === targetFormat) {
+    if (reasoning.policy.adapter === "responses") providerResponse = captureReasoning(providerResponse, reasoning);
+    else if (claudeBinding) providerResponse = captureClaudeThinking(providerResponse, claudeBinding);
+    else providerResponse = captureSignedTurns(providerResponse, reasoning);
+  }
+
+  const sharedCtx = { provider, model, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, requestedModel, clientRawRequest, onRequestSuccess, pxpipe: pxpipeSummary, reqTag, log, pluginResult, semanticCacheEnabled, sourceFormat };
   const appendLog = (extra) => appendRequestLog({ model: trackedModel, provider, connectionId, ...extra }).catch(() => { })
   const trackDone = () => { trackPendingRequest(trackedModel, provider, connectionId, false); releaseSlotOnce(); };
 

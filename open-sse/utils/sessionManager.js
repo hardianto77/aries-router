@@ -32,10 +32,10 @@ if (cleanupInterval.unref) cleanupInterval.unref();
  * Get or create a session ID for the given connection.
  *
  * The binary generates a session ID once at startup: `rs() + Date.now()`.
- * Since aries is long-running, we simulate this "per-launch" behavior by
+ * Since 9router is long-running, we simulate this "per-launch" behavior by
  * storing a generated ID in memory for each connection.
  *
- * - If aries restarts, the ID changes (matching binary restart behavior).
+ * - If 9router restarts, the ID changes (matching binary restart behavior).
  * - Within a running instance, the ID is stable for that connection.
  * - This enables prompt caching while using the EXACT random logic of the binary.
  *
@@ -135,7 +135,7 @@ function extractAntigravitySession(body) {
     return m ? normalizeSessionId(m[1]) : null;
 }
 
-function extractClientSessionId(headers, body, scope = "") {
+export function extractClientSessionId(headers, body, scope = "", conversationOnly = false) {
     // Claude Code sends the session in a header AND in metadata.user_id; the header
     // survives translation to formats that drop metadata (e.g. Responses API).
     const claude = extractClaudeCodeSession(body?.metadata?.user_id)
@@ -147,6 +147,7 @@ function extractClientSessionId(headers, body, scope = "") {
         const v = headerValue(headers, key);
         if (v) return v;
     }
+    if (conversationOnly) return normalizeSessionId(body?.session_id) || normalizeSessionId(body?.conversation_id);
     const requestId = (scope === "kiro" || scope === "antigravity") ? null : headerValue(headers, "x-client-request-id");
     if (requestId) return requestId;
     const fromBody =

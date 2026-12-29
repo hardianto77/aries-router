@@ -190,24 +190,6 @@ export function buildGptMePayload(model, body) {
 
   if (!outMessages.length) outMessages = [{ role: "user", content: "hi" }];
 
-  if (role.length > 650) {
-    const keepRole = toolMode
-      ? buildToolInstructions(bodyObj, "fenced").slice(0, 650)
-      : systemText.trim().slice(0, 650);
-    const extraSys = systemText.trim();
-    if (toolMode && extraSys && extraSys.length <= 600) {
-      const prefix = "[System Instructions]\n" + extraSys.slice(0, 350) + "\n\n";
-      const first = outMessages[0];
-      if (first && first.role === "user") {
-        if (typeof first.content === "string") first.content = prefix + first.content;
-        else if (Array.isArray(first.content)) first.content = [{ type: "text", text: prefix }, ...first.content];
-      } else {
-        outMessages.unshift({ role: "user", content: prefix });
-      }
-    }
-    role = keepRole;
-  }
-
   return { model, role, messages: outMessages, toolMode };
 }
 
@@ -392,7 +374,7 @@ export class GptMeExecutor extends BaseExecutor {
   frameFailure(err, identity) {
     const code = err?.upstreamCode || "";
     const message = err instanceof Error ? err.message : String(err);
-    if (code === "limit" || code === "budget" || code === "busy") {
+    if (code === "limit" || code === "budget") {
       return {
         response: errorResponse(429,
           "Every gpt.me egress IP has used today's allowance (5/IP + 5 bonus). Rotate the proxy pool or wait for the UTC reset.",
@@ -428,32 +410,7 @@ export class GptMeExecutor extends BaseExecutor {
 
     const built = buildGptMePayload(upstreamModel, body);
     // toolMode is router-internal; the wire body is exactly {model, role, messages}
-    const buildCompact = (pl, maxChars = 4800) => {
-      const msgs = Array.isArray(pl.messages) ? pl.messages : [];
-      const lastUser = [...msgs].reverse().find((m) => m?.role === "user") || msgs[msgs.length - 1];
-      if (!lastUser) return { model: pl.model, role: "", messages: [{ role: "user", content: "hi" }] };
-      let txt = typeof lastUser.content === "string"
-        ? lastUser.content
-        : Array.isArray(lastUser.content)
-          ? lastUser.content.map((p) => p?.text || "").join(" ")
-          : "";
-      txt = txt.replace(/^\[System Instructions\][\s\S]*?\n\n/, "").trim();
-      const markerIdx = txt.lastIndexOf("<project_instructions>");
-      if (markerIdx >= 0) {
-        const tailIdx = txt.lastIndexOf("</project_instructions>");
-        if (tailIdx > markerIdx) txt = txt.slice(tailIdx + 23).trim() || txt;
-      }
-      return {
-        model: pl.model,
-        role: (pl.role || "").slice(0, 650),
-        messages: [{ role: "user", content: (txt || "hi").slice(-maxChars) }],
-      };
-    };
-    let payload = { model: built.model, role: built.role, messages: built.messages };
-    // Avoid wasted 413 RTT when bypass/system rules exceed gpt.me payload ceiling (~6.5 KB)
-    if (JSON.stringify(payload).length > 5800) {
-      payload = buildCompact(payload, 4800);
-    }
+    const payload = { model: built.model, role: built.role, messages: built.messages };
     const wantedTools = built.toolMode;
     const identity = { url: GPTME_URL, headers: this.buildHeaders(), transformedBody: payload };
 
@@ -462,13 +419,6 @@ export class GptMeExecutor extends BaseExecutor {
     let limitHit = false;
     try {
       upstream = await this.post(null, payload, signal, proxyOptions);
-      if (upstream.status === 413) {
-        log?.warn?.("GPTME", "upstream 413 too_long - retrying with compact payload");
-        upstream = await this.post(null, { ...buildCompact(payload, 1400), role: "" }, signal, proxyOptions);
-        if (upstream.status === 413) {
-          upstream = await this.post(null, { ...buildCompact(payload, 600), role: "" }, signal, proxyOptions);
-        }
-      }
       if (upstream.status === 429) {
         const j = await upstream.json().catch(() => null);
         const code = j?.error?.code || "";

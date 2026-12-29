@@ -23,6 +23,21 @@ export const CACHE_TTL = {
   modelAlias: 3600  // 1 hour
 };
 
+// Bound capture independently from client-supplied native history.
+const REPLAY_FRAME_CHARS = 2 * 1024 * 1024;
+export const THINKING_LIMITS = {
+  frameChars: REPLAY_FRAME_CHARS,
+  streamChars: 4 * REPLAY_FRAME_CHARS,
+  nativeChars: 32 * 1024 * 1024,
+  items: 256,
+  entryBytes: 3 * 1024 * 1024,
+  ttlMs: 7 * 24 * 60 * 60 * 1000,
+  cleanupMs: 60 * 60 * 1000,
+  maxRows: 30_000,
+  maxBytes: 128 * 1024 * 1024,
+  maxSqlJsBytes: 4 * 1024 * 1024,
+};
+
 // Memory management config
 export const MEMORY_CONFIG = {
   sessionTtlMs: 2 * 60 * 60 * 1000,
@@ -58,6 +73,10 @@ export const SEARXNG_URL = envUrl("SEARXNG_URL", "http://localhost:8888/search")
 
 // Idle deadline for Responses SSE buffered into a non-streaming reply.
 export const RESPONSES_JSON_IDLE_TIMEOUT_MS = envMs("RESPONSES_JSON_IDLE_TIMEOUT_MS", 120 * 1000);
+
+// How long the combo empty-stream peek waits for the first real content frame before
+// committing to the candidate (fail-open: a slow but valid stream is never held).
+export const EMPTY_PEEK_DEADLINE_MS = envMs("EMPTY_PEEK_DEADLINE_MS", 45 * 1000);
 
 // Stream watchdog budget: one timer covering BOTH phases — before the first upstream byte
 // (prefill, aborts as "stream first-chunk timeout") and between chunks once tokens flow

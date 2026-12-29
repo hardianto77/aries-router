@@ -17,9 +17,8 @@ export const SSE_HEADERS_NO_BUFFER = {
 // Variant for client-facing SSE responses (adds permissive CORS)
 export const SSE_HEADERS_CORS = {
   "Content-Type": "text/event-stream",
-  "Cache-Control": "no-cache, no-transform",
+  "Cache-Control": "no-cache",
   "Connection": "keep-alive",
-  "X-Accel-Buffering": "no",
   "Access-Control-Allow-Origin": "*"
 };
 

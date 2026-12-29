@@ -1,8 +1,9 @@
-import { getProviderConnections, validateApiKey, updateProviderConnection, getSettings, getProxyPools } from "@/lib/localDb";
+import { getProviderConnections, getProviderConnectionById, validateApiKey, updateProviderConnection, getSettings, getProxyPools } from "@/lib/localDb";
 import { resolveConnectionProxyConfig, pickProxyPoolId, quarantineProxy, isProxyQuarantined } from "@/lib/network/connectionProxy";
 import { isProxyUrlDead } from "@/lib/network/residentialProxyEngine.js";
-import { formatRetryAfter, checkFallbackError, isModelLockActive, buildModelLockUpdate, getEarliestModelLockUntil, isFreePiCreditOrCapError, isFreePiFreeBypass, MODEL_LOCK_ALL } from "open-sse/services/accountFallback.js";
+import { formatRetryAfter, checkFallbackError, isModelLockActive, buildModelLockUpdate, getEarliestModelLockUntil, isFreePiCreditOrCapError, isFreePiFreeBypass, MODEL_LOCK_PREFIX, MODEL_LOCK_ALL } from "open-sse/services/accountFallback.js";
 import { MAX_RATE_LIMIT_COOLDOWN_MS } from "open-sse/config/errorConfig.js";
+import { getAzureDeploymentPool } from "open-sse/providers/azureDeployment.js";
 import { resolveProviderId, FREE_PROVIDERS, FREE_TIER_PROVIDERS, AI_PROVIDERS } from "@/shared/constants/providers.js";
 import { getAntigravityQuotaCache, getAntigravityModelQuota } from "./antigravityQuota.js";
 import { getConsistentMachineIdSync } from "@/shared/utils/machineId";
@@ -12,6 +13,13 @@ import { getAffinityConnectionId, setAffinityConnection, touchAffinity, clearAff
 import { tripCircuitBreaker, isCircuitBreakerOpen, recordCircuitSuccess } from "./circuitBreaker.js";
 import { cooldownRegistry } from "./cooldownRegistry.js";
 import { callerFingerprint, rememberServed, servedForThread } from "./callerSticky.js";
+import { recoverCodexRateLimitLocks } from "./codexQuotaRecovery.js";
+import { recoverClaudeRateLimitLocks, isClaudeUsageAvailable } from "./claudeQuotaRecovery.js";
+
+const RATE_LIMIT_RECOVERY = {
+  codex: recoverCodexRateLimitLocks,
+  claude: recoverClaudeRateLimitLocks,
+};
 
 export { apiKeyGateFailure, shouldLogAuthFailure } from "./keyGate.js";
 import * as log from "../utils/logger.js";
@@ -163,6 +171,19 @@ function githubMonthlyResetMs(status, errorText, provider) {
  * @param {string|null} model - Model name for per-model rate limit filtering
  */
 export async function getProviderCredentials(provider, excludeConnectionIds = null, model = null, options = {}) {
+  const credentials = await selectProviderCredentials(provider, excludeConnectionIds, model, options);
+  const providerId = resolveProviderId(provider);
+  const recoverRateLimitLocks = RATE_LIMIT_RECOVERY[providerId];
+  if (!recoverRateLimitLocks) return credentials;
+  if (!credentials?.allRateLimited) {
+    recoverRateLimitLocks(providerId, model);
+    return credentials;
+  }
+  if (!await recoverRateLimitLocks(providerId, model)) return credentials;
+  return selectProviderCredentials(provider, excludeConnectionIds, model, options);
+}
+
+async function selectProviderCredentials(provider, excludeConnectionIds = null, model = null, options = {}) {
   // Pins are restored from the database at boot. Awaiting here (resolved after first
   // call) keeps the first request after a restart on its owning account.
   await hydrateAffinity();
@@ -417,6 +438,9 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
     // Antigravity quota cache is lazy: only populated after that account returns 409/429.
     const isAntigravity = providerId === "antigravity";
     const antigravityQuotaCache = isAntigravity && model ? getAntigravityQuotaCache() : null;
+    const isAzureDeployment = providerId === "azure" && model;
+    const azurePoolOwnsModel = isAzureDeployment && connections.some((conn) =>
+      getAzureDeploymentPool(conn.providerSpecificData).includes(model));
 
     // Filter out model-locked, excluded, circuit-broken, cooldown-quarantined, and Antigravity quota-exhausted connections.
     const availableConnections = connections.filter(c => {
@@ -426,6 +450,11 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
       if (!bypassAccountBillingLock && isCircuitBreakerOpen(c.id)) return false;
       if (!bypassAccountBillingLock && cooldownRegistry.isCooling(c.id)) return false;
       if (model && cooldownRegistry.isCooling(`${c.id}|${model}`)) return false;
+      if (isAzureDeployment) {
+        const data = c.providerSpecificData;
+        if (data?.deploymentMode === "pool" && !getAzureDeploymentPool(data).includes(model)) return false;
+        if (data?.deploymentMode !== "pool" && azurePoolOwnsModel && data?.deployment !== model) return false;
+      }
       const enabled = c.providerSpecificData?.enabledModels;
       if (providerId === "codex" && Array.isArray(enabled) && enabled.length && requestedModel && !enabled.includes(requestedModel)) return false;
       if (resolveProviderId(providerId) === "freepi" && model && isFreePiApiKeyConnection(c) && !isFreePiApiKeySupportedModel(model)) return false;
@@ -563,6 +592,24 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
       }
     }
 
+    if (!connection && callerKey && isContinuation && resolveProviderId(providerId) === "freepi") {
+      const prevId = servedForThread(callerKey, body);
+      const prev = prevId ? availableConnections.find((c) => c.id === prevId && !isFreePiApiKeyConnection(c)) : null;
+      if (prev) {
+        connection = prev;
+        log.info("AUTH", `${provider} | continuation with no pin → keeping ${connection.id?.slice(0, 8)} (history rewritten?)`);
+        try {
+          const { reserveFreePiSlot } = await import("open-sse/executors/freepi.js");
+          reserveFreePiSlot(connection.accessToken || connection.apiKey || "");
+        } catch (_) {}
+        touchConnection(connection);
+        if (conversationKey) {
+          setAffinityConnection(providerId, conversationKey, connection.id);
+          touchAffinity(providerId, conversationKey, connection.id);
+        }
+      }
+    }
+
     if (connection) {
       // skip strategy
     } else if (resolveProviderId(providerId) === "freepi" && (strategy === "least-loaded" || strategy === "round-robin" || availableConnections.length > 0)) {
@@ -582,7 +629,9 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
       for (let offset = 0; offset < fpN; offset++) {
         const idx = (fpStart + offset) % fpN;
         const candidate = fpOrdered[idx];
-        const pressure = getFreePiQueuePressure(candidate.accessToken || candidate.apiKey || "");
+        const pressure = isFreePiApiKeyConnection(candidate)
+          ? { total: getActiveConnLoad(candidate.id) }
+          : getFreePiQueuePressure(candidate.accessToken || candidate.apiKey || "");
         if (pressure.total < bestLoad) {
           best = candidate;
           bestIdx = idx;
@@ -594,7 +643,11 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
       connection = best || fpOrdered[0];
       // Claim it immediately: two requests selecting in the same tick would
       // otherwise both see "idle" and pile onto one account.
-      reserveFreePiSlot(connection.accessToken || connection.apiKey || "");
+      if (isFreePiApiKeyConnection(connection)) {
+        claimConnSlot(connection.id);
+      } else {
+        reserveFreePiSlot(connection.accessToken || connection.apiKey || "");
+      }
       if (bestLoad > 0) {
         log.info("AUTH", `${provider} | all accounts busy (shortest queue ${bestLoad}) → least-loaded ${connection.id?.slice(0, 8)}`);
       }
@@ -629,15 +682,7 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
       touchConnection(connection);
     }
 
-    if (!connection && callerKey && isContinuation && resolveProviderId(providerId) === "freepi") {
-      const prevId = servedForThread(callerKey, body);
-      const prev = prevId ? availableConnections.find((c) => c.id === prevId) : null;
-      if (prev) {
-        connection = prev;
-        log.debug("AUTH", "freepi | callerSticky matched " + (prev.id ? prev.id.slice(0, 8) : ""));
-      }
-    }
-    if (connection && callerKey && resolveProviderId(providerId) === "freepi") {
+    if (connection && callerKey && resolveProviderId(providerId) === "freepi" && !isFreePiApiKeyConnection(connection)) {
       rememberServed(callerKey, connection.id, body);
     }
     if (connection && conversationKey && allowAffinity) {
@@ -725,6 +770,7 @@ export async function getProviderCredentials(provider, excludeConnectionIds = nu
       testStatus: connection.testStatus,
       lastError: connection.lastError,
       // Pass full connection for clearAccountError to read modelLock_* keys
+      availableAccountCount: availableConnections.length,
       _activeConnectionCount: connections.length,
       _connection: connection
     };
@@ -975,6 +1021,60 @@ export async function clearAccountError(connectionId, currentConnection, model =
   }
 
   await updateProviderConnection(connectionId, clearObj);
+}
+
+const RATE_LIMIT_STATUS = 429;
+
+function getWindowRemainingPercent(window) {
+  if (!window || typeof window !== "object" || window.unlimited) return null;
+  if (typeof window.remainingPercentage === "number") return window.remainingPercentage;
+  const total = Number(window.total);
+  const used = Number(window.used);
+  if (total > 0 && Number.isFinite(used)) return ((total - used) / total) * 100;
+  return null;
+}
+
+function hasQuotaCapacity(quotas) {
+  const measured = Object.values(quotas || {}).map(getWindowRemainingPercent).filter((v) => v !== null);
+  return measured.length > 0 && measured.every((v) => v > 0);
+}
+
+function isLockReleasedByUsage(provider, usage, lockKey) {
+  if (provider === "codex") return usage.limitReached === false;
+  if (provider === "claude") {
+    const model = lockKey === MODEL_LOCK_ALL ? null : lockKey.slice(MODEL_LOCK_PREFIX.length);
+    return isClaudeUsageAvailable(usage, model);
+  }
+  return hasQuotaCapacity(usage.quotas);
+}
+
+export async function releaseRateLimitFromUsage(connectionId, usage, readStartedAt) {
+  if (!usage?.quotas || usage.message) return false;
+  const conn = await getProviderConnectionById(connectionId);
+  if (!conn || Number(conn.errorCode) !== RATE_LIMIT_STATUS) return false;
+  if (new Date(conn.lastErrorAt).getTime() > readStartedAt) return false;
+
+  const now = Date.now();
+  const lockKeys = Object.keys(conn).filter((k) => k.startsWith(MODEL_LOCK_PREFIX) && conn[k]);
+  const activeLocks = lockKeys.filter((k) => new Date(conn[k]).getTime() > now);
+  let released;
+  if (activeLocks.length) {
+    released = activeLocks.filter((k) => isLockReleasedByUsage(conn.provider, usage, k));
+    if (released.length === 0) return false;
+  } else {
+    if (!isLockReleasedByUsage(conn.provider, usage, MODEL_LOCK_ALL)) return false;
+    released = [];
+  }
+
+  const update = Object.fromEntries(lockKeys
+    .filter((k) => released.includes(k) || !activeLocks.includes(k))
+    .map((k) => [k, null]));
+  if (released.length === activeLocks.length) {
+    Object.assign(update, { testStatus: "active", lastError: null, errorCode: null, lastErrorAt: null, backoffLevel: 0 });
+  }
+  await updateProviderConnection(conn.id, update);
+  log.info("AUTH", `${conn.provider} | usage shows quota available, released ${released.length || "stale"} 429 lock(s) for ${conn.id?.slice(0, 8)}`);
+  return true;
 }
 
 const INTERNAL_PROBE_KEY = "__aries-internal-probe__";

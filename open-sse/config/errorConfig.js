@@ -107,10 +107,14 @@ export const ERROR_RULES = [
   // another account (or fail as 429) and leave the account alone.
   { provider: "freepi", text: "queue_overflow", cooldownMs: 0, lock: false },
   { provider: "freepi", text: "queue_timeout", cooldownMs: 0, lock: false },
-  // Concurrent single-flight rejections are contention, not quota exhaustion: rotate without locking.
+  // Single-concurrency upstream overlap ("one request at a time") is transient contention,
+  // not quota exhaustion: rotate unpinned turns to another account without locking this one.
   { provider: "freepi", text: "one request at a time", cooldownMs: 0, lock: false, retryOther: true },
   { provider: "freepi", text: "\"code\":\"concurrent\"", cooldownMs: 0, lock: false, retryOther: true },
-  // Upstream per-account heuristic flag (from xrouter c2cc12b): rotate to sibling account instead of locking all.
+  // Upstream intrusion heuristics flag a whole ACCOUNT (not the credential, not the
+  // request shape) with 403 intrusion_blocked, while its siblings keep answering.
+  // The generic 403 rule locked all three accounts and turned a one-account flag
+  // into a 503 for the model. Keep the account, rotate to another one.
   { provider: "freepi", text: "intrusion_blocked", cooldownMs: 0, lock: false, retryOther: true },
   { provider: "codex", text: "model is not supported when using codex with a chatgpt account", cooldownMs: MAX_RATE_LIMIT_COOLDOWN_MS },
   // Intl gateway blocks affect the account/IP, so let the connection back off.
@@ -121,6 +125,19 @@ export const ERROR_RULES = [
   { text: "improperly formed request", cooldownMs: COOLDOWN.long },
   { text: "rate limit",               backoff: true },
   { text: "too many requests",        backoff: true },
+  // Groq reports a per-minute token quota (TPM) as HTTP 413 with its own
+  // `rate_limit_exceeded` code in the body (#5981). Without these rules the 413
+  // fell through to the request-scoped branch: no model lock, no backoff, so the
+  // fallback strategy retried the same groq member first on every new request
+  // for the whole quota window. The provider's own classification is authoritative.
+  { text: "rate_limit_exceeded",      backoff: true },
+  { text: "tokens per minute",        backoff: true },
+  { text: "requests per minute",      backoff: true },
+  // Canonical Gemini/OpenAI quota wording (#5982) — "quota exceeded" never
+  // matches "You exceeded your current quota", so a quota error surfacing
+  // through the all-accounts-locked 503 envelope only got the generic
+  // transient cooldown instead of rate-limit backoff.
+  { text: "exceeded your current quota", backoff: true },
   { text: "concurrency limit",        cooldownMs: COOLDOWN.short },
   { text: "quota exceeded",           backoff: true },
   { text: "insufficient credit",      backoff: true },
@@ -164,7 +181,7 @@ export const COOLDOWN_MS = {
   requestNotAllowed: COOLDOWN.short,
 };
 
-// Fallback budgets (restored — tokenharbor multi-account rotation needs them)
+// Fallback budgets (restored — multi-account rotation)
 export const OPENCODE_FALLBACK_BUDGET_MS = 90 * 1000;
 export const GENERIC_FALLBACK_BUDGET_MS = 40 * 1000;
 export const MULTI_ACCOUNT_COMPAT_FALLBACK_BUDGET_MS = 90 * 1000;

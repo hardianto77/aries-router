@@ -55,8 +55,6 @@ const STRIP_RULES = [
   // `thinking` object on minimax — the message blames the content, the actual
   // cause is the param; glm/step accept it. Verified against NIM 2026-11-30.
   { provider: "nvidia", match: /minimax/i, drop: ["thinking"] },
-  // OVH Kepler OpenAI endpoints reject non-standard `thinking` object with HTTP 400.
-  { provider: "ovh", drop: ["thinking"] },
   // OpenCode Go's relay rejects `response_format` for its deepseek family with HTTP
   // 400 — both json_schema and json_object — while glm / kimi / mimo / minimax /
   // qwen / grok / gpt on the same relay accept it. The rejection body is either a

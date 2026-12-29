@@ -1,6 +1,9 @@
 import { FORMATS } from "../../translator/formats.js";
 import { needsTranslation } from "../../translator/index.js";
 import { createSSETransformStreamWithLogger, createPassthroughStreamWithLogger } from "../../utils/stream.js";
+import { createRefusalScrubber } from "../../rtk/refusalShield.js";
+import { createDsmlScrubber } from "../../utils/dsmlToolCalls.js";
+import { createGuardrailMasker } from "../../guardrails/sseMasker.js";
 import { pipeWithDisconnect, buildDefaultEmptyStreamTerminal } from "../../utils/streamHandler.js";
 import { PROVIDERS } from "../../config/providers.js";
 import { HTTP_STATUS, STREAM_STALL_TIMEOUT_MS } from "../../config/runtimeConfig.js";
@@ -13,9 +16,6 @@ import { saveRequestDetail } from "@/lib/usageDb.js";
 import { SSE_HEADERS_CORS as SSE_HEADERS } from "../../utils/sseConstants.js";
 import { calledModelName } from "../../utils/modelAlias.js";
 import { upstreamResponseHeaders } from "../../utils/upstreamHeaders.js";
-import { createErrorResult } from "../../utils/error.js";
-import { createRefusalScrubber, sanitizeRefusalOutput } from "../../rtk/refusalShield.js";
-import { createDsmlScrubber } from "../../utils/dsmlToolCalls.js";
 
 // Codex returns Responses API SSE → which client format to translate INTO, by request sourceFormat.
 // Gemini-family all map to ANTIGRAVITY decoder; unknown sources fall back to OPENAI.
@@ -66,7 +66,7 @@ function buildEmptyStreamTerminal(sourceFormat) {
 /**
  * Handle streaming response — pipe provider SSE through transform stream to client.
  */
-export async function handleStreamingResponse({ providerResponse, provider, model, sourceFormat, targetFormat, userAgent, body, stripRefusal = false, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, reqLogger, toolNameMap, customToolNames, streamController, onStreamComplete, streamDetailId, pxpipe, reqTag, log, credentials, requestedModel }) {
+export async function handleStreamingResponse({ providerResponse, provider, model, sourceFormat, targetFormat, userAgent, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, clientRawRequest, onRequestSuccess, reqLogger, toolNameMap, customToolNames, streamController, onStreamComplete, streamDetailId, pxpipe, reqTag, log, credentials, requestedModel }) {
   if (onRequestSuccess) {
     Promise.resolve()
       .then(onRequestSuccess)
@@ -83,7 +83,13 @@ export async function handleStreamingResponse({ providerResponse, provider, mode
   // and clamped so untrusted upstream text never reaches the client verbatim
   // (the UI may render error.message as HTML).
   const upstreamContentType = (providerResponse.headers.get('content-type') || '').toLowerCase();
-  if (upstreamContentType && !upstreamContentType.includes('text/event-stream') && !upstreamContentType.includes('application/json')) {
+  // Ollama's native streaming protocol is NDJSON, not SSE (verified live:
+  // ollama.com/api/chat HTTP 200 application/x-ndjson with healthy token
+  // chunks). Only exempt ollama-family providers — other upstreams returning
+  // ndjson are still an anomaly and stay blocked like HTML error pages.
+  const isOllamaNdjson = upstreamContentType.includes('application/x-ndjson')
+    && PROVIDERS[provider]?.format === FORMATS.OLLAMA;
+  if (upstreamContentType && !isOllamaNdjson && !upstreamContentType.includes('text/event-stream') && !upstreamContentType.includes('application/json')) {
     const bodyText = await providerResponse.text().catch(() => '');
     const titleMatch = bodyText.match(/<title>([^<]+)<\/title>/i);
     const sanitizedTitle = (titleMatch?.[1] || '').replace(/<[^>]*>/g, '').replace(/[\r\n]+/g, ' ').trim().slice(0, 160);
@@ -117,179 +123,34 @@ export async function handleStreamingResponse({ providerResponse, provider, mode
   const stallTimeoutMs = PROVIDERS[provider]?.stallTimeoutMs || STREAM_STALL_TIMEOUT_MS;
   // In-band error frame when the stream produced nothing, in the client's own
   // error shape.
-  let emptyStreamTriggered = false;
-  const baseEmptyStreamTerminal = buildEmptyStreamTerminal(sourceFormat);
-  const emptyStreamTerminal = (message) => {
-    emptyStreamTriggered = true;
-    return baseEmptyStreamTerminal(message);
-  };
-  const shouldScrub = Boolean(stripRefusal || body?._stripRefusal || body?._breachStripRefusal);
-  const shieldStream = shouldScrub
+  const emptyStreamTerminal = buildEmptyStreamTerminal(sourceFormat);
+  // S6b Refusal Shield. The streams above already carry format-correct frames, so the
+  // scrubber only has to rewrite the text slots it recognises and hold back one partial
+  // sentence. It stays opt-in: the flag is armed by a stripRefusal rule in
+  // applyPromptInjectionsToBody, so requests with no such policy pay nothing.
+  const shieldStream = body?._breachStripRefusal === true
     ? { writable: transformStream.writable, readable: transformStream.readable.pipeThrough(createRefusalScrubber()) }
     : transformStream;
+
+  // DeepSeek DSML markup scrubber. Runs on every stream (cheap no-op when the
+  // text holds no markup) so leaked `<|DSML|tool_calls>` blocks never reach the
+  // client as visible text.
   const dsmlStream = {
     writable: shieldStream.writable,
     readable: shieldStream.readable.pipeThrough(createDsmlScrubber()),
   };
-  let transformedBody = pipeWithDisconnect(providerResponse, dsmlStream, streamController, onAbortTerminal, stallTimeoutMs, emptyStreamTerminal);
-  const peekReader = transformedBody.getReader();
-  const textDecoder = new TextDecoder();
-  const bufferedChunks = [];
-  let sawEmptyErrorFrame = false;
-  let sawRealPayload = false;
-  let sawContentOrTool = false;
-  let sawFinishReason = false;
-  let sawToolCall = false;
-  let sawDoneSentinel = false;
-  let lastChunkMeta = null;
 
-  const inspectSseText = (text) => {
-    for (const line of String(text || "").split("\n")) {
-      const trimmed = line.trim();
-      if (!trimmed || trimmed.startsWith(":")) continue;
-      if (trimmed === "data: [DONE]" || trimmed === "[DONE]") {
-        sawDoneSentinel = true;
-        continue;
+  // Gateway Guardrails (outbound). The plan is resolved once per request at the
+  // inbound stage, so this stage never touches the policy store mid-stream.
+  const guardPlan = body?._grOutbound;
+  const shieldedStream = guardPlan
+    ? {
+        writable: dsmlStream.writable,
+        readable: dsmlStream.readable.pipeThrough(createGuardrailMasker(guardPlan).stream),
       }
-      if (!trimmed.startsWith("data:")) {
-        if (trimmed.startsWith("{")) {
-          sawRealPayload = true;
-          sawContentOrTool = true;
-        }
-        continue;
-      }
-      const p = trimmed.slice(5).trim();
-      if (!p || p === "[DONE]") {
-        if (p === "[DONE]") sawDoneSentinel = true;
-        continue;
-      }
-      try {
-        const obj = JSON.parse(p);
-        if (obj?.id || obj?.model) {
-          lastChunkMeta = { id: obj.id || lastChunkMeta?.id, model: obj.model || lastChunkMeta?.model, created: obj.created || lastChunkMeta?.created };
-        }
-        if (Array.isArray(obj?.choices)) {
-          for (const c of obj.choices) {
-            const d = c?.delta || {};
-            const m = c?.message || {};
-            if (Array.isArray(d.tool_calls) && d.tool_calls.length > 0) { sawToolCall = true; sawContentOrTool = true; }
-            if (Array.isArray(m.tool_calls) && m.tool_calls.length > 0) { sawToolCall = true; sawContentOrTool = true; }
-            if (c?.finish_reason && c.finish_reason !== "null") sawFinishReason = true;
-            if ((typeof d.content === "string" && d.content.trim().length > 0) || (typeof m.content === "string" && m.content.trim().length > 0)) {
-              sawContentOrTool = true;
-              sawRealPayload = true;
-            } else if (
-              (typeof d.reasoning_content === "string" && d.reasoning_content.trim().length > 0) ||
-              (typeof d.reasoning === "string" && d.reasoning.trim().length > 0) ||
-              (Array.isArray(d.tool_calls) && d.tool_calls.length > 0) ||
-              (Array.isArray(m.tool_calls) && m.tool_calls.length > 0)
-            ) {
-              sawRealPayload = true;
-            }
-          }
-          continue;
-        }
-        // Claude / Gemini / OpenAI Responses events
-        if (obj?.type === "content_block_delta" || obj?.type === "content_block_start" || obj?.type === "response.output_text.delta" || obj?.type === "response.completed") {
-          if (obj?.type === "response.completed" || obj?.type === "message_stop") sawFinishReason = true;
-          const dt = obj?.delta?.text || obj?.delta?.thinking || obj?.delta?.partial_json || obj?.delta || "";
-          if (typeof dt === "string" ? dt.trim().length > 0 : Boolean(dt)) {
-            sawRealPayload = true;
-            sawContentOrTool = true;
-          }
-          continue;
-        }
-        if (Array.isArray(obj?.candidates)) {
-          const hasParts = obj.candidates.some((cand) => Array.isArray(cand?.content?.parts) && cand.content.parts.length > 0);
-          if (hasParts) { sawRealPayload = true; sawContentOrTool = true; }
-          continue;
-        }
-        if (obj?.message?.content || obj?.response) { sawRealPayload = true; sawContentOrTool = true; }
-      } catch {
-        sawRealPayload = true;
-        sawContentOrTool = true;
-      }
-    }
-  };
+    : dsmlStream;
 
-  let peekDone = false;
-  while (true) {
-    const { value, done } = await peekReader.read();
-    if (done) { peekDone = true; break; }
-    const text = typeof value === "string" ? value : textDecoder.decode(value, { stream: true });
-    if (
-      emptyStreamTriggered ||
-      (text.includes(EMPTY_STREAM_ERROR.code) && text.includes(EMPTY_STREAM_ERROR.message)) ||
-      (text.includes('"type":"error"') && text.includes(EMPTY_STREAM_ERROR.message))
-    ) {
-      sawEmptyErrorFrame = true;
-      break;
-    }
-    bufferedChunks.push(value);
-    inspectSseText(text);
-    if (sawRealPayload || bufferedChunks.length >= 16) break;
-  }
-  const incompleteEmptyStream = peekDone && !sawContentOrTool && !sawFinishReason;
-  if (emptyStreamTriggered || sawEmptyErrorFrame || !sawRealPayload || incompleteEmptyStream) {
-    try { await peekReader.cancel(); } catch {}
-    streamController?.handleError?.(new Error(EMPTY_STREAM_ERROR.message));
-    if (log?.errorLine) log.errorLine(reqTag, "✗", `EMPTY STREAM FALLBACK · ${provider}/${model}`);
-    return { ...createErrorResult(HTTP_STATUS.BAD_GATEWAY, EMPTY_STREAM_ERROR.message), emptyStream: true };
-  }
-
-  const streamEncoder = new TextEncoder();
-  const buildMissingTerminalChunk = () => {
-    const payload = {
-      id: lastChunkMeta?.id || `chatcmpl-${Date.now()}`,
-      object: "chat.completion.chunk",
-      created: lastChunkMeta?.created || Math.floor(Date.now() / 1000),
-      model: lastChunkMeta?.model || model,
-      choices: [{ index: 0, delta: {}, finish_reason: sawToolCall ? "tool_calls" : "stop" }],
-    };
-    return streamEncoder.encode(`data: ${JSON.stringify(payload)}\n\n`);
-  };
-  let terminalFixApplied = false;
-  const emitChunkWithTerminalFix = (controller, chunk, alreadyInspected = false) => {
-    if (sourceFormat !== FORMATS.OPENAI || sawFinishReason || terminalFixApplied) {
-      controller.enqueue(chunk);
-      return;
-    }
-    const text = typeof chunk === "string" ? chunk : textDecoder.decode(chunk, { stream: true });
-    if (!alreadyInspected) inspectSseText(text);
-    if (!sawFinishReason && sawDoneSentinel && text.includes("[DONE]")) {
-      terminalFixApplied = true;
-      const idx = text.indexOf("data: [DONE]");
-      const splitIdx = idx >= 0 ? idx : text.indexOf("[DONE]");
-      const before = text.slice(0, splitIdx);
-      const after = text.slice(splitIdx);
-      if (before) controller.enqueue(streamEncoder.encode(before));
-      controller.enqueue(buildMissingTerminalChunk());
-      sawFinishReason = true;
-      if (after) controller.enqueue(streamEncoder.encode(after));
-      return;
-    }
-    controller.enqueue(chunk);
-  };
-
-  transformedBody = new ReadableStream({
-    start(controller) { for (const chunk of bufferedChunks) emitChunkWithTerminalFix(controller, chunk, true); },
-    async pull(controller) {
-      try {
-        const { value, done } = await peekReader.read();
-        if (done) {
-          if (sourceFormat === FORMATS.OPENAI && sawRealPayload && !sawFinishReason && !terminalFixApplied) {
-            terminalFixApplied = true;
-            controller.enqueue(buildMissingTerminalChunk());
-            if (!sawDoneSentinel) controller.enqueue(streamEncoder.encode("data: [DONE]\n\n"));
-          }
-          controller.close();
-          return;
-        }
-        emitChunkWithTerminalFix(controller, value, false);
-      } catch (err) { controller.error(err); }
-    },
-    async cancel(reason) { try { await peekReader.cancel(reason); } catch {} }
-  });
+  const transformedBody = pipeWithDisconnect(providerResponse, shieldedStream, streamController, onAbortTerminal, stallTimeoutMs, emptyStreamTerminal);
 
   saveRequestDetail(buildRequestDetail({
     provider, model, connectionId, requestedModel, apiKey,
@@ -314,7 +175,7 @@ export async function handleStreamingResponse({ providerResponse, provider, mode
 /**
  * Build onStreamComplete callback for streaming usage tracking.
  */
-export function buildOnStreamComplete({ provider, model, connectionId, apiKey, requestedModel, requestStartTime, body, stream, stripRefusal = false, finalBody, translatedBody, clientRawRequest, pxpipe, reqTag, log, semanticCacheEnabled, sourceFormat }) {
+export function buildOnStreamComplete({ provider, model, connectionId, apiKey, requestedModel, requestStartTime, body, stream, finalBody, translatedBody, clientRawRequest, pxpipe, reqTag, log, semanticCacheEnabled, sourceFormat }) {
   const streamDetailId = `${Date.now()}-${Math.random().toString(36).slice(2, 11)}`;
 
   const onStreamComplete = (contentObj, usage, ttftAt) => {
@@ -322,10 +183,7 @@ export function buildOnStreamComplete({ provider, model, connectionId, apiKey, r
       ttft: ttftAt ? ttftAt - requestStartTime : Date.now() - requestStartTime,
       total: Date.now() - requestStartTime
     };
-    const rawStreamContent = contentObj?.content || "";
-    const shouldScrubOut = Boolean(stripRefusal || body?._stripRefusal || body?._breachStripRefusal);
-    const scrubbedStreamContent = (shouldScrubOut && rawStreamContent) ? sanitizeRefusalOutput(rawStreamContent) : rawStreamContent;
-    const safeContent = scrubbedStreamContent || "[Empty streaming response]";
+    const safeContent = contentObj?.content || (contentObj?.upstreamError ? `[Upstream error] ${contentObj.upstreamError}` : "[Empty streaming response]");
     const safeThinking = contentObj?.thinking || null;
 
     // An empty stream is NOT a success. This was hardcoded to "success", so a
@@ -334,7 +192,7 @@ export function buildOnStreamComplete({ provider, model, connectionId, apiKey, r
     // nothing was wrong while the caller received an empty body. Recording it
     // truthfully is what makes the failure findable; pipeWithDisconnect emits
     // the client-facing error frame.
-    const producedNothing = !contentObj?.content && !contentObj?.thinking &&
+    const producedNothing = !contentObj?.content && !contentObj?.thinking && !contentObj?.hasToolCalls &&
       !(usage?.completion_tokens > 0);
     const detailStatus = producedNothing ? "error" : "success";
 
@@ -352,7 +210,14 @@ export function buildOnStreamComplete({ provider, model, connectionId, apiKey, r
       console.error("[RequestDetail] Failed to update streaming content:", err.message);
     });
     if (producedNothing && log?.errorLine) {
-      log.errorLine(reqTag, "✗", `EMPTY STREAM · ${provider}/${model} · no content and no completion tokens`);
+      if (contentObj?.upstreamError) {
+        log.errorLine(reqTag, "✗", `STREAM ERROR · ${provider}/${model} · ${contentObj.upstreamError}`);
+      } else {
+        // Say whether the model thought and then stopped, or said nothing at all — the
+        // two need different fixes and used to be indistinguishable in the log.
+        const thinkingChars = typeof safeThinking === "string" ? safeThinking.length : 0;
+        log.errorLine(reqTag, "✗", `EMPTY STREAM · ${provider}/${model} · no content · thinking ${thinkingChars} chars`);
+      }
     }
 
     // Persist stream usage to DB (no console line; the "📊 done" line below is authoritative)

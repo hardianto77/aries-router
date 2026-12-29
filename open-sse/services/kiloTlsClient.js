@@ -8,7 +8,7 @@ import {
 } from "./wreqSessionPool.js";
 
 const DEFAULT_TIMEOUT_MS = 120000;
-const PROXY_CONNECT_TIMEOUT_MS = 25000;
+const PROXY_CONNECT_TIMEOUT_MS = 12000;
 const MAX_TLS_SESSIONS = 16;
 const SESSION_IDLE_TTL_MS = 3 * 60 * 1000;
 const SESSION_SWEEP_INTERVAL_MS = 60 * 1000;

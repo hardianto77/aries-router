@@ -309,7 +309,7 @@ export function turnFailure(detail, core, instructions) {
     if (refused && turnsAway(instructions)) {
         return new AgyTurnError(`agy: Antigravity answered 429 to this system prompt: ${words} — ${hint(instructions)}`, 400);
     }
-    if (/QUOTA_EXHAUSTED|RESOURCE_EXHAUSTED|MODEL_CAPACITY_EXHAUSTED|Individual quota reached|quota reached|Resets in \d+|code 429\b/i.test(words)) {
+    if (/QUOTA_EXHAUSTED|RESOURCE_EXHAUSTED|MODEL_CAPACITY_EXHAUSTED|code 429\b/i.test(words)) {
         return new AgyTurnError(`agy: Antigravity quota or rate limit reached${words ? `: ${words}` : ""}` +
             (refused
                 ? " — Antigravity answers this same bare 429 to a system prompt it turns away whatever quota is left, so if quota remains it is not a quota and waiting will not help"
@@ -323,7 +323,7 @@ let shimDirPromise = null;
 /** The stdio MCP server agy is given as `nc`, resolved from this file. */
 export function mcpServerPath() {
     try {
-        const direct = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "lib", "agy-mcp-server.mjs");
+        const direct = fileURLToPath(new URL("../lib/agy-mcp-server.mjs", import.meta.url));
         if (fs.existsSync(direct))
             return direct;
     }
@@ -336,7 +336,7 @@ export function mcpServerPath() {
         if (fs.existsSync(candidate))
             return candidate;
     }
-    return path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "lib", "agy-mcp-server.mjs");
+    return fileURLToPath(new URL("../lib/agy-mcp-server.mjs", import.meta.url));
 }
 function shellQuote(value) {
     return `'${value.replace(/'/g, `'\\''`)}'`;

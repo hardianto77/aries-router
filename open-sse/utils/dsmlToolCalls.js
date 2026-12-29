@@ -12,7 +12,7 @@ const DSML_CHILD_NAME_ONLY_RE = /<(\w+)>([\s\S]*?)<\/\1>/g;
 const DSML_CHILD_NAMED_RE = /<parameter\s+name="([^"]*)"[^>]*>([\s\S]*?)<\/parameter>/gi;
 
 const STRAY_CLOSE_SRC =
-  `</${FW}DSML${FW}\\s*(?:tool_calls|invoke|parameter|calls)\\s*>\\n*` + `|</(?:parameter|invoke)>\\n*`;
+  `</${FW}DSML${FW}(?:tool_calls|invoke|parameter|calls)\\s*>\\n*` + `|</(?:parameter|invoke)>\\n*`;
 const DSML_STRAY_CLOSE_RE = new RegExp(STRAY_CLOSE_SRC, "gi");
 const DSML_PARTIAL_OPEN_RE = new RegExp(`(<${FW}DSML${FW}[^<]*)$`, "i");
 
@@ -132,10 +132,10 @@ function parseDsmlArgs(inner) {
 
 export function hasDsmlToolCalls(text) {
   if (!text || typeof text !== "string") return false;
-  return /[/\u200b]*[｜|]+DSML[｜|]+/i.test(text);
+  return /[/]?[｜|]+DSML[｜|]+/i.test(text);
 }
 
-const DSML_ANY_TAG_RE = new RegExp(`<\\u200b*/?\\u200b*${FW}DSML${FW}[^>]*>`, "gi");
+const DSML_ANY_TAG_RE = new RegExp(`</?${FW}DSML${FW}[^>]*>`, "gi");
 const DSML_LOOSE_MARKUP_RE = new RegExp(
   `</?${FW}DSML${FW}[^>]*>|</?(?:tool_calls|function_calls|invoke|parameter)\\s*>`,
   "gi",
@@ -202,26 +202,14 @@ export function createDsmlScrubber() {
     const msg = obj?.choices?.[0]?.message;
     const delta = obj?.choices?.[0]?.delta;
     for (const holder of [msg, delta]) {
-      if (!holder) continue;
-      if (typeof holder.content === "string") {
-        const combined = contentCarry ? contentCarry + holder.content : holder.content;
-        if (hasDsmlToolCalls(combined) || contentCarry) {
-          const held = heldDsmlTail(combined);
-          const body = held ? combined.slice(0, combined.length - held.length) : combined;
-          contentCarry = held;
-          holder.content = stripDsmlMarkup(body);
-          touched = true;
-        }
-      }
-      if (Array.isArray(holder.tool_calls)) {
-        for (const tc of holder.tool_calls) {
-          const args = tc?.function?.arguments;
-          if (typeof args === "string" && hasDsmlToolCalls(args)) {
-            tc.function.arguments = args.replace(/<\u200b*\/?\u200b*[｜|]+DSML[｜|]+[^>"\\]*>/gi, "");
-            touched = true;
-          }
-        }
-      }
+      if (!holder || typeof holder.content !== "string") continue;
+      const combined = contentCarry ? contentCarry + holder.content : holder.content;
+      if (!hasDsmlToolCalls(combined) && !contentCarry) continue;
+      const held = heldDsmlTail(combined);
+      const body = held ? combined.slice(0, combined.length - held.length) : combined;
+      contentCarry = held;
+      holder.content = stripDsmlMarkup(body);
+      touched = true;
     }
     return touched ? `data: ${JSON.stringify(obj)}` : line;
   };

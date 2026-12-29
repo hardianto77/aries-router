@@ -26,34 +26,30 @@ async function lookupLocal(hostname) {
   }
 }
 
+/**
+ * dns=local is opt-in: it exposes target lookups to the system resolver.
+ * Keep the original request origin for HTTP Host, TLS SNI and certificate checks.
+ */
 export async function createProxyDispatcher(options) {
   const url = new URL(options.uri);
   const modes = url.searchParams.getAll("dns");
-  const socks5 = url.protocol === "socks5:" || url.protocol === "socks5h:";
+  const socks5 = url.protocol === "socks5:";
   if (modes.length && (!socks5 || modes.length !== 1 || !["local", "remote"].includes(modes[0]))) {
     throw dnsModeError();
   }
-  if (url.protocol === "socks5h:") {
-    url.protocol = "socks5:";
-  }
   const { ProxyAgent, Socks5ProxyAgent } = await import("undici");
-  const isLoopback = url.hostname === "127.0.0.1" || url.hostname === "localhost";
+  // Fast fail for dead proxies: 3.5s connect timeout + 6s headers timeout
+  // This allows aggressive pool rotation (trying 5-8 proxies) before Cloudflare 524 cuts the stream!
   const agentOptions = {
     ...options,
-    uri: url.toString(),
-    connect: { timeout: isLoopback ? 5000 : 3000, ecdhCurve: TLS_ECDH_CURVE, ...(options.connect || {}) },
-    requestTls: { ecdhCurve: TLS_ECDH_CURVE, ...(options.requestTls || {}) },
-    headersTimeout: options.headersTimeout || 20000,
-    bodyTimeout: options.bodyTimeout || 60000,
-    keepAliveTimeout: 10000,
-    keepAliveMaxTimeout: 30000,
-    pipelining: 1,
+    connect: { timeout: 3500, ecdhCurve: TLS_ECDH_CURVE },
+    requestTls: { ecdhCurve: TLS_ECDH_CURVE },
+    headersTimeout: 6000,
     maxHeaderSize: 64 * 1024,
   };
-  if (modes[0] !== "local") {
-    return new ProxyAgent(agentOptions);
-  }
+  if (modes[0] !== "local") return new ProxyAgent(agentOptions);
 
+  // Override only the tunnel destination, not the origin used by Undici's pool/TLS.
   class LocalDnsSocksProxyAgent extends Socks5ProxyAgent {
     async createSocks5Connection(hostname, port) {
       const host = hostname.replace(/^\[|\]$/g, "");
@@ -62,5 +58,5 @@ export async function createProxyDispatcher(options) {
     }
   }
   url.searchParams.delete("dns");
-  return new LocalDnsSocksProxyAgent(url.toString(), options);
+  return new LocalDnsSocksProxyAgent(url, options);
 }
