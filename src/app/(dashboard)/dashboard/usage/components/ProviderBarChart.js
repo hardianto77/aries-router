@@ -34,7 +34,7 @@ const fmtCost = (n) => {
 // lines then overlap the neighbouring row. One line, cut to fit the gutter.
 function AxisTick({ x, y, payload }) {
   const text = String(payload.value);
-  const shown = text.length > 20 ? `${text.slice(0, 19)}…` : text;
+  const shown = text.length > 16 ? `${text.slice(0, 15)}…` : text;
   return (
     <text x={x} y={y} dy={3} textAnchor="end" fontSize={10} fill="currentColor" fillOpacity={0.8}>
       {shown}
@@ -74,10 +74,10 @@ export default function ProviderBarChart({ byProvider, labels }) {
   const label = viewMode === "tokens" ? "Tokens" : viewMode === "cost" ? "Estimated cost" : "Requests";
 
   return (
-    <Card className="flex min-w-0 flex-col gap-3 p-3 sm:p-4">
-      <div className="flex items-center justify-between gap-2">
+    <Card className="flex min-w-0 flex-col gap-3" padding="sm">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <span className="text-xs font-semibold text-text-muted uppercase tracking-wider">By Provider</span>
-        <div className="inline-flex items-center gap-1 rounded-lg border border-border bg-sidebar/60 p-0.5">
+        <div className="inline-flex items-center gap-1 rounded-[var(--r-control)] border border-border-subtle bg-surface-2 p-0.5">
           <button
             type="button"
             onClick={() => setViewMode("tokens")}
@@ -124,7 +124,7 @@ export default function ProviderBarChart({ byProvider, labels }) {
               tickLine={false}
               axisLine={false}
               interval={0}
-              width={132}
+              width={108}
             />
             <Tooltip
               contentStyle={{

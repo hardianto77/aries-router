@@ -43,10 +43,10 @@ export default function TopModelsChart({ byModel }) {
   const unit = viewMode === "tokens" ? "tokens" : "req";
 
   return (
-    <Card className="flex min-w-0 flex-col gap-3 p-4">
-      <div className="flex items-center justify-between gap-2">
+    <Card className="flex min-w-0 flex-col gap-3" padding="sm">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <span className="text-xs font-semibold text-text-muted uppercase tracking-wider">Top Models</span>
-        <div className="inline-flex items-center gap-1 rounded-lg border border-border bg-sidebar/60 p-0.5">
+        <div className="inline-flex items-center gap-1 rounded-[var(--r-control)] border border-border-subtle bg-surface-2 p-0.5">
           <button
             type="button"
             onClick={() => setViewMode("tokens")}

@@ -5,6 +5,7 @@ import Card from "@/shared/components/Card";
 import Button from "@/shared/components/Button";
 import Drawer from "@/shared/components/Drawer";
 import Pagination from "@/shared/components/Pagination";
+import { TableScroll } from "@/shared/components/PageShell";
 import { cn } from "@/shared/utils/cn";
 import { AI_PROVIDERS, getProviderByAlias } from "@/shared/constants/providers";
 
@@ -269,9 +270,9 @@ export default function RequestDetailsTab() {
         </div>
       </Card>
 
-      <Card padding="none">
-        <div className="overflow-x-auto">
-          <table className="w-full min-w-[880px]">
+      <Card padding="none" className="overflow-hidden min-w-0">
+        <TableScroll className="mx-0 px-0" minWidth="min-w-[880px]">
+          <table className="w-full">
             <thead>
               <tr className="border-b border-black/5 dark:border-white/5">
                 <th className="text-left p-4 text-sm font-semibold text-text-main">Timestamp</th>
@@ -288,7 +289,7 @@ export default function RequestDetailsTab() {
             <tbody>
               {loading ? (
                 <tr>
-                  <td colSpan="7" className="p-8 text-center text-text-muted">
+                  <td colSpan={9} className="p-8 text-center text-text-muted">
                     <div className="flex items-center justify-center gap-2">
                       <span className="material-symbols-outlined animate-spin text-[20px]">progress_activity</span>
                       Loading...
@@ -297,7 +298,7 @@ export default function RequestDetailsTab() {
                 </tr>
               ) : details.length === 0 ? (
                 <tr>
-                  <td colSpan="7" className="p-8 text-center text-text-muted">
+                  <td colSpan={9} className="p-8 text-center text-text-muted">
                     No request details found
                   </td>
                 </tr>
@@ -357,7 +358,7 @@ export default function RequestDetailsTab() {
               )}
             </tbody>
           </table>
-        </div>
+        </TableScroll>
 
         {!loading && details.length > 0 && (
           <div className="border-t border-black/5 dark:border-white/5">

@@ -72,9 +72,9 @@ function TopologyUnavailableNote() {
 
 function RecentRequests({ requests = [] }) {
   return (
-    <Card className="flex min-w-0 flex-col overflow-hidden bg-surface border border-border-subtle" padding="none" style={{ height: 420 }}>
+    <Card className="flex min-w-0 flex-col overflow-hidden bg-surface border border-border-subtle h-[340px] lg:h-[420px]" padding="none">
       {/* Header */}
-      <div className="px-3 sm:px-4 py-2.5 border-b border-border-subtle shrink-0 flex items-center justify-between bg-surface-2/40">
+      <div className="px-3 sm:px-4 py-2.5 border-b border-border-subtle shrink-0 flex flex-wrap items-center justify-between gap-2 bg-surface-2/40">
         <div className="flex items-center gap-2">
           <span className="material-symbols-outlined text-base text-text-muted">stream</span>
           <span className="text-xs font-semibold text-text-muted uppercase tracking-wider">Live Requests Stream</span>
@@ -93,16 +93,16 @@ function RecentRequests({ requests = [] }) {
           </a>
         </div>
       ) : (
-        <div className="flex-1 overflow-y-auto custom-scrollbar">
-          <table className="w-full border-collapse text-xs">
+        <div className="flex-1 overflow-auto custom-scrollbar">
+          <table className="w-full min-w-[340px] table-fixed border-collapse text-xs">
             <thead className="sticky top-0 bg-surface/95 backdrop-blur-xs border-b border-border-subtle z-10">
               <tr>
                 <th className="py-2.5 pl-3 pr-1 text-center font-semibold text-text-muted w-8" title="Status">
                   <span className="material-symbols-outlined text-xs leading-none select-none text-text-muted/60">radio_button_checked</span>
                 </th>
                 <th className="py-2.5 px-2 text-left font-semibold text-text-muted">Model</th>
-                <th className="py-2.5 px-2 text-right font-semibold text-text-muted whitespace-nowrap">Tokens (In / Out)</th>
-                <th className="py-2.5 pl-2 pr-3 text-right font-semibold text-text-muted w-20">Time</th>
+                <th className="py-2.5 px-2 text-right font-semibold text-text-muted whitespace-nowrap w-28 sm:w-32">Tokens (In/Out)</th>
+                <th className="py-2.5 pl-2 pr-3 text-right font-semibold text-text-muted w-16 sm:w-20">Time</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-border-subtle/50">
@@ -115,12 +115,12 @@ function RecentRequests({ requests = [] }) {
                       <span className={`inline-block size-2.5 rounded-full ${ok ? "bg-success" : "bg-danger"}`} />
                     </td>
                     <td className="py-2.5 px-2 font-mono text-xs text-text-main align-middle min-w-0" title={cleanModel}>
-                      <span className="truncate max-w-full font-medium text-text-main group-hover:text-primary transition-colors">
+                      <span className="block truncate max-w-full font-medium text-text-main group-hover:text-primary transition-colors">
                         {cleanModel}
                       </span>
                     </td>
-                    <td className="py-2.5 px-2 text-right whitespace-nowrap align-middle">
-                      <div className="inline-flex items-center gap-2 font-mono text-xs">
+                    <td className="py-2.5 px-2 text-right whitespace-nowrap align-middle tabular-nums">
+                      <div className="inline-flex items-center gap-1.5 font-mono text-xs">
                         <span className="text-text-main font-medium">{fmt(r.promptTokens)}↑</span>
                         <span className="text-success font-medium">{fmt(r.completionTokens)}↓</span>
                         {r.cachedTokens > 0 && (
@@ -498,20 +498,20 @@ export default function UsageStats({ period: periodProp, setPeriod: setPeriodPro
           emptyMessage: "No usage recorded yet.",
           renderSummaryCells: (group) => (
             <>
-              <td className="px-6 py-3 text-text-muted">-</td>
-              <td className="px-6 py-3 text-right">{fmt(group.summary.requests)}</td>
-              <td className="px-6 py-3 text-right text-text-muted whitespace-nowrap">{fmtTime(group.summary.lastUsed)}</td>
+              <td className="px-3 sm:px-5 py-2.5 sm:py-3 text-text-muted">-</td>
+              <td className="px-3 sm:px-5 py-2.5 sm:py-3 text-right tabular-nums">{fmt(group.summary.requests)}</td>
+              <td className="px-3 sm:px-5 py-2.5 sm:py-3 text-right text-text-muted whitespace-nowrap tabular-nums">{fmtTime(group.summary.lastUsed)}</td>
             </>
           ),
           renderDetailCells: (item) => (
             <>
-              <td className={`px-6 py-3 font-medium transition-colors ${item.pending > 0 ? "text-primary" : ""}`}>
+              <td className={`px-3 sm:px-5 py-2.5 sm:py-3 max-w-[220px] truncate font-medium transition-colors ${item.pending > 0 ? "text-primary" : ""}`}>
                 {item.rawModel}
                 {item.resolvedModel && item.resolvedModel !== item.rawModel && <div className="truncate text-xs text-text-muted" title={item.resolvedModel}>→ {item.resolvedModel}</div>}
               </td>
-              <td className="px-6 py-3"><Badge variant={item.pending > 0 ? "primary" : "neutral"} size="sm">{item.provider}</Badge></td>
-              <td className="px-6 py-3 text-right">{fmt(item.requests)}</td>
-              <td className="px-6 py-3 text-right text-text-muted whitespace-nowrap">{fmtTime(item.lastUsed)}</td>
+              <td className="px-3 sm:px-5 py-2.5 sm:py-3"><Badge variant={item.pending > 0 ? "primary" : "neutral"} size="sm">{item.provider}</Badge></td>
+              <td className="px-3 sm:px-5 py-2.5 sm:py-3 text-right tabular-nums">{fmt(item.requests)}</td>
+              <td className="px-3 sm:px-5 py-2.5 sm:py-3 text-right text-text-muted whitespace-nowrap tabular-nums">{fmtTime(item.lastUsed)}</td>
             </>
           ),
         };
@@ -534,22 +534,22 @@ export default function UsageStats({ period: periodProp, setPeriod: setPeriodPro
           emptyMessage: "No account-specific usage recorded yet.",
           renderSummaryCells: (group) => (
             <>
-              <td className="px-6 py-3 text-text-muted">-</td>
-              <td className="px-6 py-3 text-text-muted">-</td>
-              <td className="px-6 py-3 text-right">{fmt(group.summary.requests)}</td>
-              <td className="px-6 py-3 text-right text-text-muted whitespace-nowrap">{fmtTime(group.summary.lastUsed)}</td>
+              <td className="px-3 sm:px-5 py-2.5 sm:py-3 text-text-muted">-</td>
+              <td className="px-3 sm:px-5 py-2.5 sm:py-3 text-text-muted">-</td>
+              <td className="px-3 sm:px-5 py-2.5 sm:py-3 text-right tabular-nums">{fmt(group.summary.requests)}</td>
+              <td className="px-3 sm:px-5 py-2.5 sm:py-3 text-right text-text-muted whitespace-nowrap tabular-nums">{fmtTime(group.summary.lastUsed)}</td>
             </>
           ),
           renderDetailCells: (item) => (
             <>
-              <td className={`px-6 py-3 font-medium transition-colors ${item.pending > 0 ? "text-primary" : ""}`}>{item.accountName || `Account ${item.connectionId?.slice(0, 8)}...`}</td>
-              <td className={`px-6 py-3 font-medium transition-colors ${item.pending > 0 ? "text-primary" : ""}`}>
+              <td className={`px-3 sm:px-5 py-2.5 sm:py-3 max-w-[220px] truncate font-medium transition-colors ${item.pending > 0 ? "text-primary" : ""}`}>{item.accountName || `Account ${item.connectionId?.slice(0, 8)}...`}</td>
+              <td className={`px-3 sm:px-5 py-2.5 sm:py-3 max-w-[220px] truncate font-medium transition-colors ${item.pending > 0 ? "text-primary" : ""}`}>
                 {item.rawModel}
                 {item.resolvedModel && item.resolvedModel !== item.rawModel && <div className="truncate text-xs text-text-muted" title={item.resolvedModel}>→ {item.resolvedModel}</div>}
               </td>
-              <td className="px-6 py-3"><Badge variant={item.pending > 0 ? "primary" : "neutral"} size="sm">{item.provider}</Badge></td>
-              <td className="px-6 py-3 text-right">{fmt(item.requests)}</td>
-              <td className="px-6 py-3 text-right text-text-muted whitespace-nowrap">{fmtTime(item.lastUsed)}</td>
+              <td className="px-3 sm:px-5 py-2.5 sm:py-3"><Badge variant={item.pending > 0 ? "primary" : "neutral"} size="sm">{item.provider}</Badge></td>
+              <td className="px-3 sm:px-5 py-2.5 sm:py-3 text-right tabular-nums">{fmt(item.requests)}</td>
+              <td className="px-3 sm:px-5 py-2.5 sm:py-3 text-right text-text-muted whitespace-nowrap tabular-nums">{fmtTime(item.lastUsed)}</td>
             </>
           ),
         };
@@ -562,22 +562,22 @@ export default function UsageStats({ period: periodProp, setPeriod: setPeriodPro
           emptyMessage: "No API key usage recorded yet.",
           renderSummaryCells: (group) => (
             <>
-              <td className="px-6 py-3 text-text-muted">-</td>
-              <td className="px-6 py-3 text-text-muted">-</td>
-              <td className="px-6 py-3 text-right">{fmt(group.summary.requests)}</td>
-              <td className="px-6 py-3 text-right text-text-muted whitespace-nowrap">{fmtTime(group.summary.lastUsed)}</td>
+              <td className="px-3 sm:px-5 py-2.5 sm:py-3 text-text-muted">-</td>
+              <td className="px-3 sm:px-5 py-2.5 sm:py-3 text-text-muted">-</td>
+              <td className="px-3 sm:px-5 py-2.5 sm:py-3 text-right tabular-nums">{fmt(group.summary.requests)}</td>
+              <td className="px-3 sm:px-5 py-2.5 sm:py-3 text-right text-text-muted whitespace-nowrap tabular-nums">{fmtTime(group.summary.lastUsed)}</td>
             </>
           ),
           renderDetailCells: (item) => (
             <>
-              <td className="px-6 py-3 font-medium font-mono text-xs">{item.apiKeyMasked || item.keyName}</td>
-              <td className="px-6 py-3">
+              <td className="px-3 sm:px-5 py-2.5 sm:py-3 max-w-[220px] truncate font-medium font-mono text-xs">{item.apiKeyMasked || item.keyName}</td>
+              <td className="px-3 sm:px-5 py-2.5 sm:py-3 max-w-[220px] truncate">
                 {item.rawModel}
                 {item.resolvedModel && item.resolvedModel !== item.rawModel && <div className="truncate text-xs text-text-muted" title={item.resolvedModel}>→ {item.resolvedModel}</div>}
               </td>
-              <td className="px-6 py-3"><Badge variant="neutral" size="sm">{item.provider}</Badge></td>
-              <td className="px-6 py-3 text-right">{fmt(item.requests)}</td>
-              <td className="px-6 py-3 text-right text-text-muted whitespace-nowrap">{fmtTime(item.lastUsed)}</td>
+              <td className="px-3 sm:px-5 py-2.5 sm:py-3"><Badge variant="neutral" size="sm">{item.provider}</Badge></td>
+              <td className="px-3 sm:px-5 py-2.5 sm:py-3 text-right tabular-nums">{fmt(item.requests)}</td>
+              <td className="px-3 sm:px-5 py-2.5 sm:py-3 text-right text-text-muted whitespace-nowrap tabular-nums">{fmtTime(item.lastUsed)}</td>
             </>
           ),
         };
@@ -591,22 +591,22 @@ export default function UsageStats({ period: periodProp, setPeriod: setPeriodPro
           emptyMessage: "No endpoint usage recorded yet.",
           renderSummaryCells: (group) => (
             <>
-              <td className="px-6 py-3 text-text-muted">-</td>
-              <td className="px-6 py-3 text-text-muted">-</td>
-              <td className="px-6 py-3 text-right">{fmt(group.summary.requests)}</td>
-              <td className="px-6 py-3 text-right text-text-muted whitespace-nowrap">{fmtTime(group.summary.lastUsed)}</td>
+              <td className="px-3 sm:px-5 py-2.5 sm:py-3 text-text-muted">-</td>
+              <td className="px-3 sm:px-5 py-2.5 sm:py-3 text-text-muted">-</td>
+              <td className="px-3 sm:px-5 py-2.5 sm:py-3 text-right tabular-nums">{fmt(group.summary.requests)}</td>
+              <td className="px-3 sm:px-5 py-2.5 sm:py-3 text-right text-text-muted whitespace-nowrap tabular-nums">{fmtTime(group.summary.lastUsed)}</td>
             </>
           ),
           renderDetailCells: (item) => (
             <>
-              <td className="px-6 py-3 font-medium font-mono text-sm">{item.endpoint}</td>
+              <td className="px-3 sm:px-5 py-2.5 sm:py-3 max-w-[220px] truncate font-medium font-mono text-sm">{item.endpoint}</td>
               <td className="px-6 py-3">
                 {item.rawModel}
                 {item.resolvedModel && item.resolvedModel !== item.rawModel && <div className="truncate text-xs text-text-muted" title={item.resolvedModel}>→ {item.resolvedModel}</div>}
               </td>
-              <td className="px-6 py-3"><Badge variant="neutral" size="sm">{item.provider}</Badge></td>
-              <td className="px-6 py-3 text-right">{fmt(item.requests)}</td>
-              <td className="px-6 py-3 text-right text-text-muted whitespace-nowrap">{fmtTime(item.lastUsed)}</td>
+              <td className="px-3 sm:px-5 py-2.5 sm:py-3"><Badge variant="neutral" size="sm">{item.provider}</Badge></td>
+              <td className="px-3 sm:px-5 py-2.5 sm:py-3 text-right tabular-nums">{fmt(item.requests)}</td>
+              <td className="px-3 sm:px-5 py-2.5 sm:py-3 text-right text-text-muted whitespace-nowrap tabular-nums">{fmtTime(item.lastUsed)}</td>
             </>
           ),
         };
@@ -627,7 +627,7 @@ export default function UsageStats({ period: periodProp, setPeriod: setPeriodPro
       {/* Period selector (hidden when controlled by parent) */}
       {!hidePeriodSelector && (
         <div className="flex w-full items-center gap-2 sm:w-auto sm:self-end">
-          <div className="grid flex-1 grid-cols-6 items-center gap-1 rounded-lg border border-border bg-bg-subtle p-1 sm:flex sm:flex-none">
+          <div className="grid flex-1 grid-cols-3 items-center gap-1 rounded-[var(--r-control)] border border-border-subtle bg-surface-2 p-1 sm:flex sm:flex-none">
             {PERIODS.map((p) => (
               <button
                 key={p.value}
@@ -704,7 +704,7 @@ export default function UsageStats({ period: periodProp, setPeriod: setPeriodPro
               "No provider usage yet" looked like. The usage chart and heatmap
               above stay: those are this key's own requests over time. */}
           {!isApiKeyUser && (stats.byProvider || stats.byModel) && (
-            <div className="grid min-w-0 grid-cols-1 gap-2 lg:grid-cols-2">
+            <div className="grid min-w-0 grid-cols-1 gap-3 md:gap-4 lg:grid-cols-2">
               <ProviderBarChart byProvider={stats.byProvider} labels={stats.providerLabels} />
               <TopModelsChart byModel={stats.byModel} />
             </div>
@@ -723,14 +723,14 @@ export default function UsageStats({ period: periodProp, setPeriod: setPeriodPro
           <select
             value={tableView}
             onChange={(e) => setTableView(e.target.value)}
-            className="w-full rounded-lg border border-border bg-surface px-3 py-1.5 text-sm font-medium text-text-main focus:outline-none focus:ring-2 focus:ring-primary/50 sm:w-auto"
+            className="h-9 w-full rounded-[var(--r-control)] border border-border bg-surface px-3 text-sm font-medium text-text-main focus:outline-none focus:ring-2 focus:ring-primary/30 sm:w-auto"
             style={{ colorScheme: 'auto' }}
           >
             {TABLE_OPTIONS.map((opt) => (
               <option key={opt.value} value={opt.value}>{opt.label}</option>
             ))}
           </select>
-          <div className="grid grid-cols-2 items-center gap-1 rounded-lg border border-border bg-bg-subtle p-1 sm:flex">
+          <div className="grid grid-cols-2 items-center gap-1 rounded-[var(--r-control)] border border-border-subtle bg-surface-2 p-1 sm:inline-flex">
             <button
               onClick={() => setViewMode("costs")}
               className={`px-3 py-1 rounded-md text-sm font-medium transition-colors ${viewMode === "costs" ? "bg-primary text-white shadow-sm" : "text-text-muted hover:text-text hover:bg-bg-hover"}`}

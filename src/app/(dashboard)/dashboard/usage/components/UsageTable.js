@@ -40,16 +40,16 @@ function ValueCells({ item, viewMode, isSummary = false }) {
   if (viewMode === "tokens") {
     return (
       <>
-        <td className="px-6 py-3 text-right text-text-muted">
+        <td className="px-3 sm:px-5 py-2.5 sm:py-3 tabular-nums text-right text-text-muted">
           {isSummary && item.promptTokens === undefined ? "-" : fmt(item.promptTokens)}
         </td>
-        <td className="px-6 py-3 text-right text-text-muted">
+        <td className="px-3 sm:px-5 py-2.5 sm:py-3 tabular-nums text-right text-text-muted">
           {item.cachedTokens ? fmt(item.cachedTokens) : "-"}
         </td>
-        <td className="px-6 py-3 text-right text-text-muted">
+        <td className="px-3 sm:px-5 py-2.5 sm:py-3 tabular-nums text-right text-text-muted">
           {isSummary && item.completionTokens === undefined ? "-" : fmt(item.completionTokens)}
         </td>
-        <td className="px-6 py-3 text-right font-medium">
+        <td className="px-3 sm:px-5 py-2.5 sm:py-3 tabular-nums text-right font-medium">
           {fmt(item.totalTokens)}
         </td>
       </>
@@ -57,16 +57,16 @@ function ValueCells({ item, viewMode, isSummary = false }) {
   }
   return (
     <>
-      <td className="px-6 py-3 text-right text-text-muted">
+      <td className="px-3 sm:px-5 py-2.5 sm:py-3 tabular-nums text-right text-text-muted">
         {isSummary && item.inputCost === undefined ? "-" : fmtCost(item.inputCost)}
       </td>
-      <td className="px-6 py-3 text-right text-text-muted">
+      <td className="px-3 sm:px-5 py-2.5 sm:py-3 tabular-nums text-right text-text-muted">
         {item.cachedCost ? fmtCost(item.cachedCost) : "-"}
       </td>
-      <td className="px-6 py-3 text-right text-text-muted">
+      <td className="px-3 sm:px-5 py-2.5 sm:py-3 tabular-nums text-right text-text-muted">
         {isSummary && item.outputCost === undefined ? "-" : fmtCost(item.outputCost)}
       </td>
-      <td className="px-6 py-3 text-right font-medium text-warning">
+      <td className="px-3 sm:px-5 py-2.5 sm:py-3 tabular-nums text-right font-medium text-warning">
         {fmtCost(item.totalCost || item.cost)}
       </td>
     </>
@@ -160,18 +160,20 @@ export default function UsageTable({
   const totalColSpan = columns.length + valueColumns.length;
 
   return (
-    <Card className="overflow-hidden">
-      <div className="p-4 border-b border-border bg-bg-alt/50">
-        <h3 className="font-semibold">{title}</h3>
-      </div>
-      <TableScroll minWidth="min-w-[720px]">
+    <Card padding="none" className="overflow-hidden min-w-0">
+      {title ? (
+        <div className="px-4 py-3 border-b border-border-subtle bg-surface-2/40">
+          <h3 className="text-sm font-semibold text-text-main">{title}</h3>
+        </div>
+      ) : null}
+      <TableScroll className="mx-0 px-0" minWidth="min-w-[680px]">
         <table className="w-full text-sm text-left">
-          <thead className="bg-bg-alt/30 text-text-muted uppercase text-xs">
+          <thead className="bg-surface-2/40 text-text-muted uppercase text-xs border-b border-border-subtle">
             <tr>
               {columns.map((col) => (
                 <th
                   key={col.field}
-                  className={`px-6 py-3 cursor-pointer hover:bg-bg-alt/50 ${col.align === "right" ? "text-right" : ""}`}
+                  className={`px-3 sm:px-5 py-3 cursor-pointer whitespace-nowrap hover:bg-bg-hover/60 ${col.align === "right" ? "text-right" : ""}`}
                   onClick={() => onToggleSort(tableType, col.field)}
                 >
                   {col.label}{" "}
@@ -181,7 +183,7 @@ export default function UsageTable({
               {valueColumns.map((col) => (
                 <th
                   key={col.field}
-                  className="px-6 py-3 text-right cursor-pointer hover:bg-bg-alt/50"
+                  className="px-3 sm:px-5 py-3 text-right cursor-pointer whitespace-nowrap hover:bg-bg-hover/60"
                   onClick={() => onToggleSort(tableType, col.field)}
                 >
                   {col.label}{" "}
@@ -198,7 +200,7 @@ export default function UsageTable({
                   className="group-summary cursor-pointer hover:bg-bg-alt/50 transition-colors"
                   onClick={() => toggleGroup(group.groupKey)}
                 >
-                  <td className="px-6 py-3">
+                  <td className="px-3 sm:px-5 py-2.5 sm:py-3 max-w-[260px]">
                     <div className="flex items-center gap-2">
                       <span className={`material-symbols-outlined text-[18px] text-text-muted transition-transform ${expanded.has(group.groupKey) ? "rotate-90" : ""}`}>
                         chevron_right
@@ -232,7 +234,7 @@ export default function UsageTable({
             ))}
             {groupedData.length === 0 && (
               <tr>
-                <td colSpan={totalColSpan} className="px-6 py-8 text-center text-text-muted">
+                <td colSpan={totalColSpan} className="px-4 py-8 text-center text-text-muted">
                   {emptyMessage}
                 </td>
               </tr>

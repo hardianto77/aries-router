@@ -75,7 +75,7 @@ export default function OverviewCards({ stats, trends }) {
   const t = trends?.totals || {};
 
   return (
-    <div className="grid min-w-0 grid-cols-1 gap-2.5 sm:grid-cols-2 md:grid-cols-3 lg:grid-cols-5 sm:gap-3">
+    <div className="grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-2 md:grid-cols-3 xl:grid-cols-5">
       <TrendCard
         label="Total Requests"
         value={fmt(stats.totalRequests)}

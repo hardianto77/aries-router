@@ -1,5 +1,7 @@
 "use client";
 import { useState, useEffect, useMemo } from "react";
+import Card from "@/shared/components/Card";
+import { TableScroll } from "@/shared/components/PageShell";
 import EmptyWithAction from "./EmptyWithAction.js";
 
 const fmt = (n) => {
@@ -55,7 +57,7 @@ function DailyBars({ daily, peak }) {
   }
 
   return (
-    <div className="flex flex-col gap-2">
+    <div className="flex flex-col gap-2 pr-2">
       <div className="flex gap-2">
         <div className="flex h-28 flex-col justify-between py-0.5 text-right text-[10px] tabular-nums text-text-muted">
           <span>{fmt(max)}</span>
@@ -164,28 +166,28 @@ export default function TokenSavingsTab({ period }) {
   }
 
   return (
-    <div className="flex flex-col gap-4">
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-        <div className="rounded-xl border border-border bg-surface-2 p-4">
-          <div className="text-xs text-text-muted">Tokens saved</div>
-          <div className="mt-1 text-2xl font-semibold text-emerald-400">{fmt(data.totals.savedTokens)}</div>
-          <div className="text-xs text-text-muted">across {fmt(data.totals.requests)} requests</div>
-        </div>
-        <div className="rounded-xl border border-border bg-surface-2 p-4">
-          <div className="text-xs text-text-muted">Est. cost avoided</div>
-          <div className="mt-1 text-2xl font-semibold text-emerald-400">{money(data.totals.savedCost)}</div>
-          <div className="text-xs text-text-muted">at live model rates</div>
-        </div>
-        <div className="rounded-xl border border-border bg-surface-2 p-4">
-          <div className="text-xs text-text-muted">Coverage</div>
-          <div className="mt-1 text-2xl font-semibold text-text-main">{models.length} models</div>
-          <div className="text-xs text-text-muted">
+    <div className="flex min-w-0 flex-col gap-4">
+      <div className="grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-3">
+        <Card padding="sm" className="min-w-0">
+          <div className="text-xs text-text-muted uppercase tracking-wider">Tokens Saved</div>
+          <div className="mt-1 text-2xl font-semibold text-emerald-400 tabular-nums">{fmt(data.totals.savedTokens)}</div>
+          <div className="text-xs text-text-muted mt-0.5 tabular-nums">across {fmt(data.totals.requests)} requests</div>
+        </Card>
+        <Card padding="sm" className="min-w-0">
+          <div className="text-xs text-text-muted uppercase tracking-wider">Est. Cost Avoided</div>
+          <div className="mt-1 text-2xl font-semibold text-emerald-400 tabular-nums">{money(data.totals.savedCost)}</div>
+          <div className="text-xs text-text-muted mt-0.5">at live model rates</div>
+        </Card>
+        <Card padding="sm" className="min-w-0">
+          <div className="text-xs text-text-muted uppercase tracking-wider">Coverage</div>
+          <div className="mt-1 text-2xl font-semibold text-text-main tabular-nums">{models.length} models</div>
+          <div className="text-xs text-text-muted mt-0.5 tabular-nums">
             {stats.activeDays} active {stats.activeDays === 1 ? "day" : "days"} of {daily.length}
           </div>
-        </div>
+        </Card>
       </div>
 
-      <div className="rounded-xl border border-border bg-surface-2 p-4">
+      <Card padding="sm" className="min-w-0">
         <div className="mb-3 flex flex-wrap items-baseline justify-between gap-2">
           <div className="text-sm font-medium text-text-main">Daily savings</div>
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-text-muted">
@@ -200,9 +202,9 @@ export default function TokenSavingsTab({ period }) {
           </div>
         </div>
         <DailyBars daily={daily} peak={data.peak} />
-      </div>
+      </Card>
 
-      <div className="rounded-xl border border-border bg-surface-2 p-4">
+      <Card padding="sm" className="min-w-0 overflow-hidden">
         <div className="mb-3 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
           <div className="text-sm font-medium text-text-main">
             Per model
@@ -226,7 +228,7 @@ export default function TokenSavingsTab({ period }) {
             {models.length === 0 ? "No savings recorded in this period yet." : "No models match your filter."}
           </div>
         ) : (
-          <div className="overflow-x-auto">
+          <TableScroll className="mx-0 px-0" minWidth="min-w-[540px]">
             <table className="w-full text-sm">
               <thead>
                 <tr className="border-b border-border">
@@ -270,12 +272,12 @@ export default function TokenSavingsTab({ period }) {
                 })}
               </tbody>
             </table>
-          </div>
+          </TableScroll>
         )}
         <div className="mt-2 text-xs text-text-muted">
           Cost is an estimate at live per-model rates; free-tier models record $0.
         </div>
-      </div>
+      </Card>
     </div>
   );
 }

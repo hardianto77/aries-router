@@ -2,12 +2,13 @@
 
 import { Suspense, useState, useCallback, useEffect, useMemo, useRef } from "react";
 import { Card, Button, Input, ModelSelectModal, CardSkeleton } from "@/shared/components";
+import PageShell, { TableScroll } from "@/shared/components/PageShell";
 import { PROVIDER_ID_TO_ALIAS } from "@/shared/constants/models";
 import { getPricingForModel, calculateCostFromTokens, formatCost } from "open-sse/providers/pricing.js";
 import { describeEmptyResponse } from "@/shared/utils/modelResponse";
 import { streamChatCompletion } from "@/shared/utils/chatStream";
 
-const MAX_MODELS = 4;
+const MAX_MODELS = 10;
 const MIN_MODELS = 1;
 
 const ALIAS_TO_PROVIDER_ID = Object.fromEntries(
@@ -312,37 +313,52 @@ function ArenaContent() {
   const done = results.filter((r) => r.data);
   const ranked = useMemo(() => buildRanking(slots, results), [slots, results]);
 
+  const filledCount = slots.filter((s) => s.trim()).length;
+
   return (
-    <div className="flex min-w-0 flex-col gap-6 px-1 sm:px-0">
-      <div className="flex flex-col gap-2">
-        <h1 className="text-xl font-bold leading-none flex items-center gap-2">
-          <span className="material-symbols-outlined size-[22px] text-[22px] leading-none shrink-0 text-primary">swords</span>
-          Compare Models
-        </h1>
-        <p className="text-sm text-text-muted">
-          Send the same prompt to up to {MAX_MODELS} models and compare speed, cost and output.
-        </p>
-        <p className="text-[11px] text-text-muted">
-          Each answer streams live, so the time to first token shows a slow model still working.
-        </p>
+    <PageShell width="content">
+      <div className="flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between">
+        <div className="flex flex-col gap-1.5 min-w-0">
+          <h1 className="text-xl font-bold leading-none flex items-center gap-2 text-text-main">
+            <span className="material-symbols-outlined size-[22px] text-[22px] leading-none shrink-0 text-primary">swords</span>
+            Compare Models
+          </h1>
+          <p className="text-sm text-text-muted">
+            Send the same prompt to up to {MAX_MODELS} models in parallel and compare speed, cost, and output.
+          </p>
+          <p className="text-[11px] text-text-muted">
+            Each answer streams live, so time to first token reflects responsiveness while slower models finish.
+          </p>
+        </div>
+        <div className="flex items-center gap-2 self-start sm:self-auto shrink-0 rounded-[var(--r-control)] border border-border-subtle bg-surface px-3 py-1.5 text-xs text-text-muted tabular-nums">
+          <span>{filledCount} ready</span>
+          <span className="text-border">·</span>
+          <span>{slots.length}/{MAX_MODELS} contenders</span>
+        </div>
       </div>
 
-      <Card padding="md" className="flex flex-col gap-4">
-        <div className="flex flex-col gap-3">
+      <Card padding="sm" className="flex flex-col gap-4 sm:p-6 min-w-0">
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
           {slots.map((model, index) => (
-            <div key={index} className="flex items-end gap-2">
+            <div key={index} className="flex items-end gap-2 min-w-0">
               <div className="min-w-0 flex-1">
                 <label className="block text-xs font-medium text-text-muted mb-1">
                   Contender {index + 1}
                 </label>
-                <div className="flex gap-2">
+                <div className="flex items-center gap-1.5 min-w-0">
                   <Input
                     value={model}
                     onChange={(e) => setSlot(index, e.target.value)}
-                    placeholder="e.g. cc/claude-sonnet-4.5 - or pick one"
-                    className="flex-1 font-mono text-sm"
+                    placeholder="e.g. fp/deepseek-v4.1-flash"
+                    className="min-w-0 flex-1 font-mono text-sm"
                   />
-                  <Button variant="secondary" icon="search" onClick={() => setShowPicker(index)} />
+                  <Button
+                    variant="secondary"
+                    icon="search"
+                    onClick={() => setShowPicker(index)}
+                    className="shrink-0"
+                    title={`Browse models for contender ${index + 1}`}
+                  />
                 </div>
               </div>
               {slots.length > MIN_MODELS && !busy && (
@@ -359,34 +375,41 @@ function ArenaContent() {
           ))}
         </div>
 
-        {slots.length < MAX_MODELS && (
-          <button
-            onClick={addSlot}
-            className="self-start flex items-center gap-1 px-2 py-1 rounded-lg text-xs font-medium text-primary hover:bg-primary/5 transition-colors"
-          >
-            <span className="material-symbols-outlined text-[16px]">add</span>
-            Add contender
-          </button>
-        )}
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          {slots.length < MAX_MODELS ? (
+            <button
+              type="button"
+              onClick={addSlot}
+              disabled={busy}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium text-primary hover:bg-primary/5 transition-colors disabled:opacity-50"
+            >
+              <span className="material-symbols-outlined text-[16px]">add</span>
+              Add contender ({slots.length}/{MAX_MODELS})
+            </button>
+          ) : (
+            <span className="text-xs text-text-muted">Maximum {MAX_MODELS} contenders reached</span>
+          )}
+        </div>
 
-        <div className="flex flex-col gap-2">
-          <label className="text-sm font-medium">Prompt</label>
+        <div className="flex flex-col gap-2 min-w-0">
+          <label className="text-sm font-medium text-text-main">Prompt</label>
           <textarea
-            className="w-full min-h-[120px] p-3 rounded-lg border border-border bg-surface-2 text-sm focus:outline-none focus:border-primary/50 transition-colors"
-            placeholder="Write a python script to parse CSV..."
+            className="w-full min-h-[110px] p-3 rounded-lg border border-border bg-surface-2 text-sm focus:outline-none focus:border-primary/50 transition-colors"
+            placeholder="Write a Python script to parse CSV..."
             value={prompt}
             onChange={(e) => setPrompt(e.target.value)}
           />
         </div>
 
-        <div className="flex justify-end">
+        <div className="flex flex-col-reverse sm:flex-row sm:items-center sm:justify-end gap-2">
           <Button
             icon={busy ? "stop_circle" : "play_arrow"}
             onClick={busy ? stopBattle : runBattle}
             disabled={busy ? false : !prompt.trim() || !slots.some((s) => s.trim())}
             variant={busy ? "secondary" : "primary"}
+            className="w-full sm:w-auto"
           >
-            {busy ? "Stop" : "Run Battle"}
+            {busy ? "Stop Battle" : `Run Battle (${filledCount})`}
           </Button>
         </div>
       </Card>
@@ -396,7 +419,7 @@ function ArenaContent() {
       )}
 
       {(done.length > 0 || busy) && (
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 min-w-0">
           {slots.map((model, index) => {
             const result = results[index]?.data;
             const loading = results[index]?.loading;
@@ -404,8 +427,15 @@ function ArenaContent() {
             const streamed = loading && result ? result.content || result.thinking : "";
             return (
               <Card key={index} padding="sm" className="h-full flex flex-col min-w-0">
-                <div className="flex items-center justify-between gap-2 pb-3 border-b border-border mb-3">
-                  <span className="font-mono text-sm font-semibold truncate min-w-0">{model || "n/a"}</span>
+                <div className="flex items-center justify-between gap-2 pb-3 border-b border-border mb-3 min-w-0">
+                  <div className="flex items-center gap-2 min-w-0 flex-1">
+                    <span className="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold bg-surface-2 text-text-muted border border-border-subtle tabular-nums">
+                      #{index + 1}
+                    </span>
+                    <span className="font-mono text-xs sm:text-sm font-semibold truncate min-w-0" title={model || "n/a"}>
+                      {model || "n/a"}
+                    </span>
+                  </div>
                   {loading && <Elapsed startedAt={results[index]?.startedAt} />}
                   {result && !loading && (
                     <span
@@ -430,7 +460,7 @@ function ArenaContent() {
                   )}
                 </div>
 
-                <div className="flex-1 overflow-auto bg-surface-2/60 rounded-lg p-3 min-w-0 border border-border-subtle">
+                <div className="flex-1 min-h-[160px] max-h-[420px] overflow-auto custom-scrollbar bg-surface-2/60 rounded-lg p-3 min-w-0 border border-border-subtle">
                   {streamed ? (
                     <pre className="text-sm font-mono whitespace-pre-wrap break-words min-w-0">
                       {streamed}
@@ -553,7 +583,7 @@ function ArenaContent() {
           title={`Pick contender ${showPicker + 1}`}
         />
       )}
-    </div>
+    </PageShell>
   );
 }
 
@@ -721,7 +751,7 @@ function FinalResult({ ranked, pick, setPick, runId }) {
       </div>
 
       {answered.length > 1 && (
-        <div className="grid grid-cols-2 lg:grid-cols-5 gap-2">
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5">
           {metrics
             .filter((m) => m.winner)
             .map(({ def, winner, best }) => (
@@ -768,7 +798,7 @@ function FinalResult({ ranked, pick, setPick, runId }) {
         </span>
       </div>
 
-      <div className="min-w-0 overflow-x-auto">
+      <TableScroll className="mx-0 px-0" minWidth="min-w-[640px]">
         <table className="w-full text-xs border-collapse">
           <thead>
             <tr className="text-text-muted border-b border-border">
@@ -841,7 +871,7 @@ function FinalResult({ ranked, pick, setPick, runId }) {
             })}
           </tbody>
         </table>
-      </div>
+      </TableScroll>
     </Card>
   );
 }

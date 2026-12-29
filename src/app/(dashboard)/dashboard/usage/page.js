@@ -3,6 +3,7 @@
 import { Suspense, useState } from "react";
 import { useSearchParams, useRouter } from "next/navigation";
 import { RequestLogger, CardSkeleton, SegmentedControl } from "@/shared/components";
+import PageShell from "@/shared/components/PageShell";
 import UsageStats from "@/shared/components/UsageStats";
 import RequestDetailsTab from "./components/RequestDetailsTab";
 import ErrorClassificationTab from "./components/ErrorClassificationTab";
@@ -45,20 +46,20 @@ function UsageContent() {
   };
 
   return (
-    <div className="flex min-w-0 flex-col gap-6 px-1 sm:px-0">
-      {/* Tabs + period selector on same row */}
-      <div className="flex flex-col flex-wrap gap-2 sm:flex-row sm:items-center sm:justify-between">
+    <PageShell width="content">
+      {/* Tabs + period selector */}
+      <div className="flex min-w-0 flex-col gap-2.5 lg:flex-row lg:items-center lg:justify-between">
         <SegmentedControl
           options={[
             { value: "overview", label: "Overview" },
             { value: "details", label: "Details" },
- { value: "errors", label: "Errors" },
- { value: "leaderboard", label: "Leaderboard" },
+            { value: "errors", label: "Errors" },
+            { value: "leaderboard", label: "Leaderboard" },
             { value: "savings", label: "Savings" },
           ]}
           value={activeTab}
           onChange={handleTabChange}
-          className="w-full sm:w-auto"
+          className="w-full lg:w-auto"
         />
         {(activeTab === "overview" || activeTab === "errors" || activeTab === "leaderboard" || activeTab === "savings") && (
           <SegmentedControl
@@ -66,7 +67,7 @@ function UsageContent() {
             value={period}
             onChange={setPeriod}
             size="sm"
-            className="w-full sm:w-auto"
+            className="w-full self-start sm:w-auto lg:self-auto"
           />
         )}
       </div>
@@ -78,9 +79,9 @@ function UsageContent() {
       )}
       {activeTab === "logs" && <RequestLogger />}
       {activeTab === "details" && <RequestDetailsTab />}
- {activeTab === "errors" && <ErrorClassificationTab period={period} />}
- {activeTab === "leaderboard" && <ModelLeaderboardTab period={period} />}
+      {activeTab === "errors" && <ErrorClassificationTab period={period} />}
+      {activeTab === "leaderboard" && <ModelLeaderboardTab period={period} />}
       {activeTab === "savings" && <TokenSavingsTab period={period} />}
-    </div>
+    </PageShell>
   );
 }

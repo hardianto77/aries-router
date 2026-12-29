@@ -78,20 +78,24 @@ export default function UsageChart({ period = "7d", updateKey = 0 }) {
   const hasData = data.some((d) => (d[cfg.dataKey] || 0) > 0);
 
   return (
-    <Card className="flex min-w-0 flex-col gap-3 p-3 sm:p-4">
-      <div
-        className="grid w-full items-center gap-1 rounded-lg border border-border bg-bg-subtle p-1 sm:w-auto sm:self-start"
-        style={{ gridTemplateColumns: `repeat(${VIEW_MODES.length}, minmax(0, 1fr))` }}
-      >
-        {VIEW_MODES.map((m) => (
-          <button
-            key={m.value}
-            onClick={() => setViewMode(m.value)}
-            className={`px-3 py-1 rounded-md text-sm font-medium transition-colors ${viewMode === m.value ? "bg-primary text-white shadow-sm" : "text-text-muted hover:text-text hover:bg-bg-hover"}`}
-          >
-            {m.label}
-          </button>
-        ))}
+    <Card className="flex min-w-0 flex-col gap-3" padding="sm">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="text-xs font-semibold text-text-muted uppercase tracking-wider">Activity Over Time</span>
+        <div
+          className="grid w-full items-center gap-1 rounded-[var(--r-control)] border border-border-subtle bg-surface-2 p-0.5 sm:inline-grid sm:w-auto"
+          style={{ gridTemplateColumns: `repeat(${VIEW_MODES.length}, minmax(0, 1fr))` }}
+        >
+          {VIEW_MODES.map((m) => (
+            <button
+              key={m.value}
+              type="button"
+              onClick={() => setViewMode(m.value)}
+              className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors ${viewMode === m.value ? "bg-primary text-white shadow-xs font-semibold" : "text-text-muted hover:text-text-main hover:bg-bg-hover"}`}
+            >
+              {m.label}
+            </button>
+          ))}
+        </div>
       </div>
 
       {loading ? (
