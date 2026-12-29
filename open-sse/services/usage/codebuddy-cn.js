@@ -61,22 +61,23 @@ async function getCodeBuddyUsage(providerId, accessToken, apiKey, providerSpecif
       body: "{}",
     }, proxyOptions);
 
+    const providerLabel = providerId === "codebuddy-intl" ? "CodeBuddy Intl" : "CodeBuddy CN";
     if (response.status === 401 || response.status === 403) {
-      return { message: "CodeBuddy CN credential invalid or expired." };
+      return { signIn: "expired", message: `${providerLabel} credential invalid or expired.` };
     }
     if (!response.ok) {
-      return { message: `CodeBuddy CN quota API error (${response.status}).` };
+      return { message: `${providerLabel} quota API error (${response.status}).` };
     }
 
     const json = await response.json();
     if (json?.code !== 0) {
-      return { message: `CodeBuddy CN quota error: ${json?.msg || "unknown"}` };
+      return { message: `${providerLabel} quota error: ${json?.msg || "unknown"}` };
     }
 
     const data = json?.data?.Response?.Data || {};
     const accounts = Array.isArray(data.Accounts) ? data.Accounts : [];
     if (accounts.length === 0) {
-      return { message: "CodeBuddy CN connected. No credit package found." };
+      return { message: `${providerLabel} connected. No credit package found.` };
     }
 
     const cycleEndMs = (acc) => {
@@ -130,6 +131,20 @@ async function getCodeBuddyUsage(providerId, accessToken, apiKey, providerSpecif
 
     const basePkg = refills[0] || accounts[0] || {};
     const plan = basePkg.PackageName || basePkg.SubProductName || "CodeBuddy";
+    const quotaEntries = Object.values(quotas);
+    const hasRemainingCredits = quotaEntries.some((q) => {
+      const total = Number(q?.total || 0);
+      const used = Number(q?.used || 0);
+      return total > 0 && used < total;
+    });
+    if (quotaEntries.length > 0 && !hasRemainingCredits) {
+      return {
+        plan,
+        quotas,
+        exhausted: true,
+        message: `${providerLabel} credits exhausted (0 remaining across active packages).`,
+      };
+    }
 
     return { plan, quotas };
   } catch (error) {

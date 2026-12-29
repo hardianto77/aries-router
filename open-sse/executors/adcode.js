@@ -95,6 +95,17 @@ function pruneTokenCache(now = Date.now()) {
   }
 }
 
+export function extractAdcodeJwtClaims(idToken) {
+  if (typeof idToken !== "string" || !idToken.includes(".")) return null;
+  const parts = idToken.split(".");
+  if (parts.length < 2) return null;
+  try {
+    return JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8"));
+  } catch {
+    return null;
+  }
+}
+
 export function clearAdcodeTokenCache() {
   tokenCache.clear();
   inflightRefresh.clear();

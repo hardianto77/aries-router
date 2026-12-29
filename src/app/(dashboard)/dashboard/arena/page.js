@@ -429,7 +429,7 @@ function ArenaContent() {
               <Card key={index} padding="sm" className="h-full flex flex-col min-w-0">
                 <div className="flex items-center justify-between gap-2 pb-3 border-b border-border mb-3 min-w-0">
                   <div className="flex items-center gap-2 min-w-0 flex-1">
-                    <span className="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold bg-surface-2 text-text-muted border border-border-subtle tabular-nums">
+                    <span className="shrink-0 text-xs font-semibold text-text-muted tabular-nums">
                       #{index + 1}
                     </span>
                     <span className="font-mono text-xs sm:text-sm font-semibold truncate min-w-0" title={model || "n/a"}>
@@ -709,17 +709,6 @@ function FinalResult({ ranked, pick, setPick, runId }) {
   // so every award needs a real finished answer.
   const answered = ranked.filter((r) => r.answered && !r.stopped);
   const metrics = useMemo(() => metricsFor(answered), [ranked]);
-  // Kept under the old names because the table below still refers to them; they
-  // are now derived from the shared metric list instead of five hand-rolled
-  // sorts that could disagree with the rail.
-  const winners = {
-    fastest: metrics.find((m) => m.def.key === "ms")?.winner || null,
-    cheapest: metrics.find((m) => m.def.key === "cost")?.winner || null,
-    leanest: metrics.find((m) => m.def.key === "tokens")?.winner || null,
-    richest: metrics.find((m) => m.def.key === "chars")?.winner || null,
-    firstToken: metrics.find((m) => m.def.key === "ttft")?.winner || null,
-  };
-
   const leader = ranked[0];
   const manual = pick != null ? ranked.find((r) => r.index === pick) : null;
   const byKey = useMemo(
@@ -812,7 +801,6 @@ function FinalResult({ ranked, pick, setPick, runId }) {
           </thead>
           <tbody>
             {ranked.map((entry, position) => {
-              const isWinner = position === 0 && entry.answered && !entry.stopped && pick == null;
               const isPicked = pick === entry.index;
               return (
                 <tr
@@ -823,20 +811,14 @@ function FinalResult({ ranked, pick, setPick, runId }) {
                     <div className="flex items-center gap-2 min-w-0">
                       <span className="text-text-muted tabular-nums w-4 shrink-0">{position + 1}</span>
                       <code className="font-mono text-text-main truncate max-w-[220px]">{entry.model}</code>
-                      {isWinner && <Badge icon="trophy" text="fastest" />}
-                      {winners.firstToken?.index === entry.index && <Badge icon="bolt" text="first token" />}
-                      {winners.cheapest?.index === entry.index && <Badge icon="payments" text="cheapest" />}
-                      {winners.richest?.index === entry.index && winners.richest?.index !== winners.leanest?.index && (
-                        <Badge icon="article" text="longest" />
-                      )}
-                      {entry.stopped && <Badge icon="stop_circle" text="stopped" />}
-                      {isPicked && <Badge icon="check" text="your pick" accent />}
                     </div>
-                    {!entry.answered && !entry.stopped && (
-                  <span className={`text-[11px] ${entry.ok ? "text-amber-500" : "text-red-500"}`}>
-                    {entry.ok ? "empty answer" : "failed"}
-                  </span>
-                )}
+                    {!entry.answered && !entry.stopped ? (
+                      <span className={`text-[11px] ${entry.ok ? "text-amber-500" : "text-red-500"}`}>
+                        {entry.ok ? "empty answer" : "failed"}
+                      </span>
+                    ) : entry.stopped ? (
+                      <span className="text-[11px] text-amber-500">stopped</span>
+                    ) : null}
                   </td>
                   <td className="py-2 px-3 text-right">
                     <MetricCell entry={entry} metric={byKey.ms} format={(v) => (v == null ? "n/a" : `${v}ms`)} />
@@ -926,19 +908,6 @@ function Elapsed({ startedAt }) {
   return (
     <span className="shrink-0 text-[11px] font-mono text-text-muted tabular-nums">
       {`${seconds}s so far`}
-    </span>
-  );
-}
-
-function Badge({ icon, text, accent }) {
-  return (
-    <span
-      className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full text-[10px] font-medium shrink-0 ${
-        accent ? "bg-primary/15 text-primary" : "bg-surface-2 text-text-muted border border-border-subtle"
-      }`}
-    >
-      <span className="material-symbols-outlined text-[11px]">{icon}</span>
-      {text}
     </span>
   );
 }

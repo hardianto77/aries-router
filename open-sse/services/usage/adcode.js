@@ -1,6 +1,7 @@
 import {
   ADCODE_USAGE_URL,
   buildAdcodeUsageHeaders,
+  extractAdcodeJwtClaims,
   resolveAdcodeIdToken,
 } from "../../executors/adcode.js";
 import { fetchWithTimeout, parseResetTime, toFiniteNumber } from "./shared.js";
@@ -115,6 +116,16 @@ export async function getAdcodeUsage(connection, proxyOptions = null) {
   const plan = promoName ? `ADCode Free (${promoName} promo)` : "ADCode Free";
   if (body?.blocked) {
     return { plan, quotas, message: "Account is currently blocked by ADCode." };
+  }
+  const claims = extractAdcodeJwtClaims(idToken);
+  if (claims?.email_verified === false) {
+    const emailLabel = claims.email ? ` (${claims.email})` : "";
+    return {
+      plan,
+      quotas,
+      emailVerified: false,
+      message: `ADCode account${emailLabel} requires email verification before Free AI chat works.`,
+    };
   }
   return { plan, quotas };
 }

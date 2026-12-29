@@ -117,7 +117,12 @@ export const ERROR_RULES = [
   // into a 503 for the model. Keep the account, rotate to another one.
   { provider: "freepi", text: "intrusion_blocked", cooldownMs: 0, lock: false, retryOther: true },
   { provider: "codex", text: "model is not supported when using codex with a chatgpt account", cooldownMs: MAX_RATE_LIMIT_COOLDOWN_MS },
-  // Intl gateway blocks affect the account/IP, so let the connection back off.
+  // Account-level CodeBuddy restrictions (11140) and depleted credit packages (14018)
+  // will not self-heal within seconds, so place them in billing cooldown instead of spinning 2s retries.
+  { provider: "codebuddy-intl", text: "restricted due to unusual activity", cooldownMs: COOLDOWN.billing },
+  { provider: "codebuddy-cn", text: "restricted due to unusual activity", cooldownMs: COOLDOWN.billing },
+  { provider: "codebuddy-intl", text: "credits exhausted", cooldownMs: COOLDOWN.billing },
+  { provider: "codebuddy-cn", text: "credits exhausted", cooldownMs: COOLDOWN.billing },
   { provider: "codebuddy-intl", text: "request illegal", backoff: true },
   { provider: "codebuddy-intl", text: "conversation id missing", backoff: true },
   { text: "no credentials",           cooldownMs: COOLDOWN.long },

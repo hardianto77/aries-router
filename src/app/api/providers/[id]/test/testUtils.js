@@ -88,6 +88,32 @@ async function probeFreePi(connection, effectiveProxy = null) {
 }
 
 // OAuth provider test endpoints
+function createCodeBuddyTestConfig(label, exportName) {
+  return {
+    checkExpiry: false,
+    refreshable: true,
+    customTest: async (connection, effectiveProxy) => {
+      const token = connection.accessToken || connection.apiKey;
+      if (!token) return { valid: false, error: `Missing ${label} token`, refreshed: false };
+      try {
+        const mod = await import("open-sse/services/usage/codebuddy-cn.js");
+        const usage = await mod[exportName](
+          connection.accessToken,
+          connection.apiKey,
+          connection.providerSpecificData,
+          effectiveProxy,
+        );
+        if (usage?.signIn === "expired" || usage?.exhausted || usage?.message) {
+          return { valid: false, error: usage.message || `${label} connection failed`, refreshed: false };
+        }
+        return { valid: true, error: null, refreshed: false, newTokens: null };
+      } catch (err) {
+        return { valid: false, error: err?.message || `${label} check failed`, refreshed: false };
+      }
+    },
+  };
+}
+
 const OAUTH_TEST_CONFIG = {
   "google-ai-plan": {
     url: "https://generativelanguage.googleapis.com/v1alpha/models/gemini-4-hydrogen:getUsagePerUserQuota",
@@ -237,25 +263,8 @@ const OAUTH_TEST_CONFIG = {
     authHeader: "Authorization",
     authPrefix: "Bearer ",
   },
-  "codebuddy-cn": { tokenExists: true },
-  "codebuddy-intl": {
-    checkExpiry: false,
-    refreshable: true,
-    customTest: async (connection, effectiveProxy) => {
-      const token = connection.accessToken || connection.apiKey;
-      if (!token) return { valid: false, error: "Missing CodeBuddy Intl token", refreshed: false };
-      try {
-        const { getCodeBuddyIntlUsage } = await import("open-sse/services/usage/codebuddy-cn.js");
-        const usage = await getCodeBuddyIntlUsage(connection.accessToken, connection.apiKey, connection.providerSpecificData, effectiveProxy);
-        if (usage?.signIn === "expired") {
-          return { valid: false, error: usage.message || "CodeBuddy Intl token expired", refreshed: false };
-        }
-        return { valid: true, error: null, refreshed: false, newTokens: null };
-      } catch (err) {
-        return { valid: false, error: err?.message || "CodeBuddy Intl check failed", refreshed: false };
-      }
-    },
-  },
+  "codebuddy-cn": createCodeBuddyTestConfig("CodeBuddy CN", "getCodeBuddyCnUsage"),
+  "codebuddy-intl": createCodeBuddyTestConfig("CodeBuddy Intl", "getCodeBuddyIntlUsage"),
   opencode: {
     checkExpiry: false,
     refreshable: false,
