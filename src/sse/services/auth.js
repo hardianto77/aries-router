@@ -810,6 +810,10 @@ export async function markAccountUnavailable(connectionId, status, errorText, pr
       msg.includes("tunnel error") ||
       msg.includes("ECONNRESET") ||
       msg.includes("ECONNREFUSED");
+    const isPayloadTooLarge = status === 413 && (msg.includes("too_long") || msg.includes("Text too long") || msg.includes("Role text too long"));
+    if (isPayloadTooLarge) {
+      return { shouldFallback: false, cooldownMs: 0 };
+    }
     const isProviderScopedError =
       status === 403 ||
       status === 429 ||
