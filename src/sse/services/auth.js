@@ -342,7 +342,7 @@ async function selectProviderCredentials(provider, excludeConnectionIds = null, 
             return makeDirectConn();
           }
         } else {
-          pickedId = await pickNextPoolId(6);
+          pickedId = await pickNextPoolId(providerId === "opencode" ? 12 : 6);
           if (!pickedId) {
             const gwConn = pickNextResiGwConn(4);
             if (gwConn) return gwConn;
@@ -823,8 +823,9 @@ export async function markAccountUnavailable(connectionId, status, errorText, pr
         quarantineProxy(poolId, 3 * 60 * 1000);
       } else if (isProviderScopedError) {
         const isGptMeDailyLimit = provider === "gptme" && (msg.includes("allowance") || msg.includes("daily") || msg.includes("limit"));
-        const isFastWindowProvider = provider === "ovh" || provider === "venice" || provider === "opencode" || provider === "kilo-free" || (provider === "gptme" && !isGptMeDailyLimit);
-        const ttlMs = isGptMeDailyLimit ? 30 * 60 * 1000 : (isFastWindowProvider ? 15 * 1000 : 60 * 1000);
+        const isOpenCodeDailyLimit = provider === "opencode" && msg.includes("FreeUsageLimitError");
+        const isFastWindowProvider = provider === "ovh" || provider === "venice" || (provider === "opencode" && !isOpenCodeDailyLimit) || provider === "kilo-free" || (provider === "gptme" && !isGptMeDailyLimit);
+        const ttlMs = isGptMeDailyLimit ? 30 * 60 * 1000 : (isOpenCodeDailyLimit ? 10 * 60 * 1000 : (isFastWindowProvider ? 15 * 1000 : 60 * 1000));
         quarantineProxy(poolId, ttlMs, provider || null);
       }
     }
@@ -838,8 +839,7 @@ export async function markAccountUnavailable(connectionId, status, errorText, pr
     }
     return { shouldFallback: false, cooldownMs: 0 };
   }
-  const connections = await getProviderConnections({ provider });
-  const conn = connections.find(c => c.id === connectionId);
+  const conn = await getProviderConnectionById(connectionId);
   const backoffLevel = conn?.backoffLevel || 0;
 
   // GitHub premium-request exhaustion is account-wide until the next UTC month.

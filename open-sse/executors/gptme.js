@@ -174,6 +174,26 @@ export function buildGptMePayload(model, body) {
 
   let outMessages = mergeTurns(turns);
 
+  // gpt.me rejects payload.role > ~2000 chars ("Role text too long"); fold overflow into first user turn
+  const MAX_GPTME_ROLE_LEN = 1800;
+  if (role.length > MAX_GPTME_ROLE_LEN) {
+    const cut = role.lastIndexOf("\n", MAX_GPTME_ROLE_LEN);
+    const splitAt = cut >= 900 ? cut : MAX_GPTME_ROLE_LEN;
+    const overflow = role.slice(splitAt).trim();
+    role = role.slice(0, splitAt).trim();
+    if (overflow) {
+      if (!outMessages.length) outMessages = [{ role: "user", content: "hi" }];
+      const firstUser = outMessages.find((m) => m.role === "user");
+      const prefix = `[System instructions continued]\n${overflow}\n\n`;
+      if (firstUser) {
+        if (typeof firstUser.content === "string") firstUser.content = prefix + firstUser.content;
+        else if (Array.isArray(firstUser.content)) firstUser.content = [{ type: "text", text: prefix }, ...firstUser.content];
+      } else {
+        outMessages.unshift({ role: "user", content: overflow });
+      }
+    }
+  }
+
   if (toolMode) {
     // Anchor the protocol at the tail of the last user turn, where the web
     // backend pays most attention (same placement the shared bridge uses).
