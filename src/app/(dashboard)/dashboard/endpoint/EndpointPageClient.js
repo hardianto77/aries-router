@@ -1580,8 +1580,9 @@ console.log(res.choices[0].message.content);`;
               onCopy={copy}
               actions={(
                 <button
+                  type="button"
                   onClick={() => setShowDisableTunnelModal(true)}
-                  className="p-2 hover:bg-danger/10 rounded-[var(--r-control)] text-danger transition-colors shrink-0"
+                  className="inline-flex h-9 w-9 items-center justify-center rounded-[var(--r-control)] border border-danger/30 bg-danger/10 text-danger hover:bg-danger/15 transition-colors shrink-0"
                   title="Disable Tunnel"
                   aria-label="Disable Tunnel"
                 >
@@ -1590,75 +1591,110 @@ console.log(res.choices[0].message.content);`;
               )}
             />
           ) : (
-            <div className="flex flex-col sm:flex-row sm:items-center gap-1.5 sm:gap-2 min-w-0">
-              <span className={`inline-flex items-center justify-center text-xs font-mono px-2 py-1 rounded shrink-0 w-[88px] text-center font-medium ${
-                tunnelEnabled ? "bg-primary/10 text-primary" : "bg-surface-2 text-text-muted"
-              }`}>Tunnel</span>
-              <div className="flex items-center gap-1.5 sm:gap-2 flex-1 min-w-0">
+            <div className="flex flex-col sm:flex-row sm:items-center gap-2 min-w-0">
+              <div className="flex items-center justify-between gap-2 sm:w-[96px] shrink-0">
+                <span className={`inline-flex items-center justify-center text-xs font-mono px-2.5 h-7 sm:h-9 w-[96px] rounded-[var(--r-control)] text-center font-medium border ${
+                  tunnelEnabled ? "bg-primary/10 border-primary/25 text-primary" : "bg-surface-2 border-border-subtle text-text-muted"
+                }`}>Tunnel</span>
+              </div>
+              <div className="flex flex-col sm:flex-row sm:items-center gap-2 flex-1 min-w-0">
                 {tunnelEnabled && !tunnelLoading && !tunnelReachable ? (
                   <>
-                    <div className="min-w-0 flex-1 flex items-center gap-2 px-3 py-1.5 rounded border border-warning/35 bg-warning/10 text-xs sm:text-sm text-warning">
+                    <div className="min-w-0 flex-1 min-h-[36px] flex items-center gap-2 px-3 py-1.5 rounded-[var(--r-control)] border border-warning/35 bg-warning/10 text-xs sm:text-sm text-warning">
                       <span className="material-symbols-outlined animate-spin text-sm shrink-0">progress_activity</span>
-                      <span className="truncate">{tunnelEverReachable ? "Tunnel reconnecting..." : "Tunnel checking..."}</span>
+                      <span className="min-w-0 break-words sm:truncate">{tunnelEverReachable ? "Tunnel reconnecting..." : "Tunnel checking..."}</span>
                     </div>
-                    <button
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="danger"
+                      icon="power_settings_new"
                       onClick={() => setShowDisableTunnelModal(true)}
-                      className="p-2 hover:bg-danger/10 rounded-[var(--r-control)] text-danger transition-colors shrink-0"
+                      className="w-full sm:w-auto shrink-0"
                       title="Disable Tunnel"
                     >
-                      <span className="material-symbols-outlined text-[18px]">power_settings_new</span>
-                    </button>
+                      Disable
+                    </Button>
                   </>
                 ) : tunnelLoading ? (
                   <>
-                    <div className="min-w-0 flex-1 flex items-center gap-2 px-3 py-1.5 rounded border border-border bg-input text-xs sm:text-sm text-text-muted">
+                    <div className="min-w-0 flex-1 min-h-[36px] flex items-center gap-2 px-3 py-1.5 rounded-[var(--r-control)] border border-border bg-input text-xs sm:text-sm text-text-muted">
                       <span className="material-symbols-outlined animate-spin text-sm shrink-0">progress_activity</span>
-                      <span className="truncate">{tunnelProgress || "Creating tunnel..."}</span>
+                      <span className="min-w-0 break-words sm:truncate">{tunnelProgress || "Creating tunnel..."}</span>
                     </div>
-                    <button
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="danger"
+                      icon="power_settings_new"
                       onClick={() => { setTunnelLoading(false); setTunnelProgress(""); }}
-                      className="p-2 hover:bg-danger/10 rounded-[var(--r-control)] text-danger transition-colors shrink-0"
+                      className="w-full sm:w-auto shrink-0"
                       title="Stop"
                     >
-                      <span className="material-symbols-outlined text-[18px]">power_settings_new</span>
-                    </button>
+                      Stop
+                    </Button>
                   </>
                 ) : tunnelStatus?.type === "error" ? (
                   <>
-                    <div className="min-w-0 flex-1 flex items-center gap-2 px-3 py-1.5 rounded border border-danger/35 bg-danger/10 text-xs sm:text-sm text-danger">
+                    <div className="min-w-0 flex-1 min-h-[36px] flex items-center gap-2 px-3 py-1.5 rounded-[var(--r-control)] border border-danger/35 bg-danger/10 text-xs sm:text-sm text-danger">
                       <span className="material-symbols-outlined text-sm shrink-0">error</span>
-                      <span className="truncate">{tunnelStatus.message}</span>
+                      <span className="min-w-0 break-words sm:truncate" title={tunnelStatus.message}>{tunnelStatus.message}</span>
                     </div>
-                    <Button size="sm" icon="cloud_upload" className="shrink-0" onClick={() => setShowEnableTunnelModal(true)}>Enable</Button>
+                    <Button
+                      size="sm"
+                      variant="primary"
+                      icon="cloud_upload"
+                      className="w-full sm:w-auto shrink-0"
+                      onClick={() => {
+                        if (!requireApiKey) {
+                          setTunnelStatus({ type: "error", message: "Security required: Enable \"Require API key\" before activating the tunnel." });
+                          return;
+                        }
+                        setShowEnableTunnelModal(true);
+                      }}
+                    >
+                      Enable Tunnel
+                    </Button>
                   </>
                 ) : tunnelChecking ? (
                   <>
-                    <div className="min-w-0 flex-1 flex items-center gap-2 px-3 py-1.5 rounded border border-border bg-input text-xs sm:text-sm text-text-muted">
+                    <div className="min-w-0 flex-1 min-h-[36px] flex items-center gap-2 px-3 py-1.5 rounded-[var(--r-control)] border border-border bg-input text-xs sm:text-sm text-text-muted">
                       <span className="material-symbols-outlined animate-spin text-sm shrink-0">progress_activity</span>
-                      <span>Checking...</span>
+                      <span>Checking tunnel...</span>
                     </div>
-                    <button
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="danger"
+                      icon="power_settings_new"
                       onClick={() => setTunnelChecking(false)}
-                      className="p-2 hover:bg-danger/10 rounded-[var(--r-control)] text-danger transition-colors shrink-0"
+                      className="w-full sm:w-auto shrink-0"
                       title="Stop"
                     >
-                      <span className="material-symbols-outlined text-[18px]">power_settings_new</span>
-                    </button>
+                      Stop
+                    </Button>
                   </>
                 ) : (
-                  <Button
-                    size="sm"
-                    icon="cloud_upload"
-                    onClick={() => {
-                      if (!requireApiKey) {
-                        setTunnelStatus({ type: "error", message: "Security required: Enable \"Require API key\" before activating the tunnel." });
-                        return;
-                      }
-                      setShowEnableTunnelModal(true);
-                    }}
-                  >
-                    Enable
-                  </Button>
+                  <>
+                    <div className="min-w-0 flex-1 min-h-[36px] flex items-center px-3 py-1.5 rounded-[var(--r-control)] border border-dashed border-border-subtle bg-surface-2/40 text-xs text-text-muted">
+                      <span className="truncate">Not enabled — expose via Cloudflare Tunnel</span>
+                    </div>
+                    <Button
+                      size="sm"
+                      variant="primary"
+                      icon="cloud_upload"
+                      className="w-full sm:w-auto shrink-0"
+                      onClick={() => {
+                        if (!requireApiKey) {
+                          setTunnelStatus({ type: "error", message: "Security required: Enable \"Require API key\" before activating the tunnel." });
+                          return;
+                        }
+                        setShowEnableTunnelModal(true);
+                      }}
+                    >
+                      Enable Tunnel
+                    </Button>
+                  </>
                 )}
               </div>
             </div>
@@ -1674,8 +1710,9 @@ console.log(res.choices[0].message.content);`;
               onCopy={copy}
               actions={(
                 <button
+                  type="button"
                   onClick={() => setShowDisableTsModal(true)}
-                  className="p-2 hover:bg-danger/10 rounded-[var(--r-control)] text-danger transition-colors shrink-0"
+                  className="inline-flex h-9 w-9 items-center justify-center rounded-[var(--r-control)] border border-danger/30 bg-danger/10 text-danger hover:bg-danger/15 transition-colors shrink-0"
                   title="Disable Tailscale"
                   aria-label="Disable Tailscale"
                 >
@@ -1684,68 +1721,93 @@ console.log(res.choices[0].message.content);`;
               )}
             />
           ) : (
-            <div className="flex flex-col sm:flex-row sm:items-center gap-1.5 sm:gap-2 min-w-0">
-              <span className={`inline-flex items-center justify-center text-xs font-mono px-2 py-1 rounded shrink-0 w-[88px] text-center font-medium ${
-                tsEnabled ? "bg-primary/10 text-primary" : "bg-surface-2 text-text-muted"
-              }`}>Tailscale</span>
-              <div className="flex items-center gap-1.5 sm:gap-2 flex-1 min-w-0">
+            <div className="flex flex-col sm:flex-row sm:items-center gap-2 min-w-0">
+              <div className="flex items-center justify-between gap-2 sm:w-[96px] shrink-0">
+                <span className={`inline-flex items-center justify-center text-xs font-mono px-2.5 h-7 sm:h-9 w-[96px] rounded-[var(--r-control)] text-center font-medium border ${
+                  tsEnabled ? "bg-primary/10 border-primary/25 text-primary" : "bg-surface-2 border-border-subtle text-text-muted"
+                }`}>Tailscale</span>
+              </div>
+              <div className="flex flex-col sm:flex-row sm:items-center gap-2 flex-1 min-w-0">
                 {tsEnabled && !tsLoading && !tsReachable ? (
                   <>
-                    <div className="min-w-0 flex-1 flex items-center gap-2 px-3 py-1.5 rounded border border-warning/35 bg-warning/10 text-xs sm:text-sm text-warning">
+                    <div className="min-w-0 flex-1 min-h-[36px] flex items-center gap-2 px-3 py-1.5 rounded-[var(--r-control)] border border-warning/35 bg-warning/10 text-xs sm:text-sm text-warning">
                       <span className="material-symbols-outlined animate-spin text-sm shrink-0">progress_activity</span>
-                      <span className="truncate">{tsEverReachable ? "Tailscale reconnecting..." : "Tailscale checking..."}</span>
+                      <span className="min-w-0 break-words sm:truncate">{tsEverReachable ? "Tailscale reconnecting..." : "Tailscale checking..."}</span>
                     </div>
-                    <button
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="danger"
+                      icon="power_settings_new"
                       onClick={() => setShowDisableTsModal(true)}
-                      className="p-2 hover:bg-danger/10 rounded-[var(--r-control)] text-danger transition-colors shrink-0"
+                      className="w-full sm:w-auto shrink-0"
                       title="Disable Tailscale"
                     >
-                      <span className="material-symbols-outlined text-[18px]">power_settings_new</span>
-                    </button>
+                      Disable
+                    </Button>
                   </>
                 ) : (tsLoading || tsConnecting) ? (
                   <>
-                    <div className="min-w-0 flex-1 flex items-center gap-2 px-3 py-1.5 rounded border border-border bg-input text-xs sm:text-sm text-text-muted">
+                    <div className="min-w-0 flex-1 min-h-[36px] flex items-center gap-2 px-3 py-1.5 rounded-[var(--r-control)] border border-border bg-input text-xs sm:text-sm text-text-muted">
                       <span className="material-symbols-outlined animate-spin text-sm shrink-0">progress_activity</span>
-                      <span className="truncate">{tsProgress || "Connecting..."}</span>
+                      <span className="min-w-0 break-words sm:truncate">{tsProgress || "Connecting..."}</span>
                     </div>
-                    {tsAuthUrl && (
+                    <div className="flex items-center gap-2 w-full sm:w-auto shrink-0">
+                      {tsAuthUrl && (
+                        <Button
+                          size="sm"
+                          variant="primary"
+                          icon="open_in_new"
+                          className="flex-1 sm:flex-initial shrink-0"
+                          onClick={() => window.open(tsAuthUrl, "tailscale_auth", "width=600,height=700,noopener,noreferrer")}
+                        >
+                          {tsAuthLabel || "Open"}
+                        </Button>
+                      )}
                       <Button
+                        type="button"
                         size="sm"
-                        icon="open_in_new"
-                        className="shrink-0"
-                        onClick={() => window.open(tsAuthUrl, "tailscale_auth", "width=600,height=700,noopener,noreferrer")}
+                        variant="danger"
+                        icon="power_settings_new"
+                        onClick={() => { setTsLoading(false); setTsConnecting(false); setTsProgress(""); clearUserAuth(); }}
+                        className="flex-1 sm:flex-initial shrink-0"
+                        title="Stop"
                       >
-                        {tsAuthLabel || "Open"}
+                        Stop
                       </Button>
-                    )}
-                    <button
-                      onClick={() => { setTsLoading(false); setTsConnecting(false); setTsProgress(""); clearUserAuth(); }}
-                      className="p-2 hover:bg-danger/10 rounded-[var(--r-control)] text-danger transition-colors shrink-0"
-                      title="Stop"
-                    >
-                      <span className="material-symbols-outlined text-[18px]">power_settings_new</span>
-                    </button>
+                    </div>
                   </>
                 ) : tsStatus?.type === "error" ? (
                   <>
-                    <div className="min-w-0 flex-1 flex items-center gap-2 px-3 py-1.5 rounded border border-danger/35 bg-danger/10 text-xs sm:text-sm text-danger">
+                    <div className="min-w-0 flex-1 min-h-[36px] flex items-center gap-2 px-3 py-1.5 rounded-[var(--r-control)] border border-danger/35 bg-danger/10 text-xs sm:text-sm text-danger">
                       <span className="material-symbols-outlined text-sm shrink-0">error</span>
-                      <span className="truncate">{tsStatus.message}</span>
+                      <span className="min-w-0 break-words sm:truncate" title={tsStatus.message}>{tsStatus.message}</span>
                     </div>
-                    <Button size="sm" icon="vpn_lock" className="shrink-0" onClick={handleOpenTsModal}>Enable</Button>
+                    <Button
+                      size="sm"
+                      variant="primary"
+                      icon="vpn_lock"
+                      className="w-full sm:w-auto shrink-0"
+                      onClick={handleOpenTsModal}
+                    >
+                      Enable Tailscale
+                    </Button>
                   </>
                 ) : (
-                  <Button
-                    size="sm"
-                    icon="vpn_lock"
-                    onClick={() => {
-                      handleOpenTsModal();
-                    }}
-                    className="bg-primary hover:bg-primary-hover text-white!"
-                  >
-                    Enable
-                  </Button>
+                  <>
+                    <div className="min-w-0 flex-1 min-h-[36px] flex items-center px-3 py-1.5 rounded-[var(--r-control)] border border-dashed border-border-subtle bg-surface-2/40 text-xs text-text-muted">
+                      <span className="truncate">Not enabled — expose via Tailscale Funnel</span>
+                    </div>
+                    <Button
+                      size="sm"
+                      variant="primary"
+                      icon="vpn_lock"
+                      className="w-full sm:w-auto shrink-0"
+                      onClick={handleOpenTsModal}
+                    >
+                      Enable Tailscale
+                    </Button>
+                  </>
                 )}
               </div>
             </div>
@@ -2543,7 +2605,7 @@ console.log(res.choices[0].message.content);`;
             </div>
           </div>
 
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             {TUNNEL_BENEFITS.map((benefit) => (
               <div key={benefit.title} className="flex flex-col items-center text-center p-3 rounded-lg bg-sidebar/50">
                 <span className="material-symbols-outlined text-xl text-primary mb-1">{benefit.icon}</span>
@@ -2557,7 +2619,7 @@ console.log(res.choices[0].message.content);`;
             Needs outbound port 7844 (TCP/UDP) and may take 10-30s to connect.
           </p>
 
-          <div className="flex gap-2">
+          <div className="flex flex-col-reverse sm:flex-row gap-2">
             <Button onClick={handleEnableTunnel} fullWidth>
               Start Tunnel
             </Button>
@@ -2574,7 +2636,7 @@ console.log(res.choices[0].message.content);`;
       >
         <div className="flex flex-col gap-4">
           <p className="text-sm text-text-muted">The Cloudflare tunnel will disconnect and its URL will stop working.</p>
-          <div className="flex gap-2">
+          <div className="flex flex-col-reverse sm:flex-row gap-2">
             <Button onClick={handleDisableTunnel} fullWidth disabled={tunnelLoading} variant="danger">
               {tunnelLoading ? "Disabling..." : "Disable"}
             </Button>
@@ -2602,7 +2664,7 @@ console.log(res.choices[0].message.content);`;
           {tsInstalled === false && !tsInstalling && (
             <div className="flex flex-col gap-3">
               <p className="text-sm text-text-muted">Install Tailscale to enable Funnel.</p>
-              <div className="flex gap-2">
+              <div className="flex flex-col-reverse sm:flex-row gap-2">
                 <Button onClick={handleInstallTailscale} fullWidth>
                   Install Tailscale
                 </Button>
@@ -2619,7 +2681,7 @@ console.log(res.choices[0].message.content);`;
                 Installing Tailscale...
               </div>
               {tsInstallLog.length > 0 && (
-                <div ref={tsLogRef} className="bg-black/5 dark:bg-white/5 rounded p-2 max-h-40 overflow-y-auto font-mono text-xs text-text-muted">
+                <div ref={tsLogRef} className="bg-surface-2 border border-border-subtle rounded-[var(--r-control)] p-2.5 max-h-40 overflow-auto whitespace-pre-wrap break-all font-mono text-xs text-text-muted">
                   {tsInstallLog.map((line, i) => (
                     <div key={i}>{line}</div>
                   ))}
@@ -2635,7 +2697,7 @@ console.log(res.choices[0].message.content);`;
                 <span className="material-symbols-outlined text-[16px]">check_circle</span>
                 Tailscale installed
               </div>
-              <div className="flex gap-2">
+              <div className="flex flex-col-reverse sm:flex-row gap-2">
                 <Button
                   onClick={() => handleConnectTailscale()}
                   fullWidth
@@ -2659,7 +2721,7 @@ console.log(res.choices[0].message.content);`;
       >
         <div className="flex flex-col gap-4">
           <p className="text-sm text-text-muted">Tailscale Funnel will stop and its URL will become unreachable.</p>
-          <div className="flex gap-2">
+          <div className="flex flex-col-reverse sm:flex-row gap-2">
             <Button onClick={handleDisableTailscale} fullWidth disabled={tsLoading} variant="danger">
               {tsLoading ? "Disabling..." : "Disable"}
             </Button>
