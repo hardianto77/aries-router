@@ -304,11 +304,18 @@ export function normalizeStartPlanResponse(response) {
         return response;
       }
       const code = typeof json?.code === "number" ? json.code : null;
-      const failed = (code !== null && code !== 0 && code !== 200) || json?.success === false || json?.type === "error";
+      const emptyOkEnvelope =
+        code === 0 &&
+        !json?.id &&
+        !Array.isArray(json?.content) &&
+        json?.type !== "message";
+      const failed = emptyOkEnvelope || (code !== null && code !== 0 && code !== 200) || json?.success === false || json?.type === "error";
       if (!failed) return response;
-      const message = json?.msg || json?.message || json?.error?.message || text;
+      const message = emptyOkEnvelope
+        ? "ZCode session invalid or expired (empty code:0 JSON envelope)"
+        : (json?.msg || json?.message || json?.error?.message || text);
       // Map 1005 (quota) AND 3009 (concurrency limit) to 429 so router fails over
-      const status = (code === 1005 || code === 3009) ? 429 : code === 3006 || code === 3001 ? 400 : 502;
+      const status = emptyOkEnvelope ? 401 : (code === 1005 || code === 3009) ? 429 : code === 3006 || code === 3001 ? 400 : 502;
       return new Response(text, { status, statusText: String(message).slice(0, 120), headers: response.headers });
     })
     .catch(() => response);
