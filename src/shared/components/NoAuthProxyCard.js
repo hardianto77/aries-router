@@ -3,17 +3,19 @@
 import { useCallback, useEffect, useState } from "react";
 import PropTypes from "prop-types";
 import Card from "./Card";
+import Button from "./Button";
 import Select from "./Select";
 import Badge from "./Badge";
 
 const NONE_PROXY_POOL_VALUE = "__none__";
+const ALL_POOLS_VALUE = "__all__";
 const STRATEGIES = [
   { value: "none", label: "None (single pool)" },
   { value: "round-robin", label: "Round-robin" },
   { value: "random", label: "Random" },
 ];
 
-export default function NoAuthProxyCard({ providerId }) {
+export default function NoAuthProxyCard({ providerId, onSyncProxy, onSyncWarp, syncing = null }) {
   const [proxyPools, setProxyPools] = useState([]);
   const [proxyPoolId, setProxyPoolId] = useState(NONE_PROXY_POOL_VALUE);
   const [rotateStrategy, setRotateStrategy] = useState("none");
@@ -22,7 +24,7 @@ export default function NoAuthProxyCard({ providerId }) {
   const [opencodeInstalled, setOpencodeInstalled] = useState(true);
   const [copiedCmd, setCopiedCmd] = useState(false);
 
-  useEffect(() => {
+  const loadNoAuthProxyState = useCallback(() => {
     let cancelled = false;
     Promise.all([
       fetch("/api/proxy-pools?isActive=true", { cache: "no-store" }).then((r) => r.ok ? r.json() : { proxyPools: [] }),
@@ -30,15 +32,17 @@ export default function NoAuthProxyCard({ providerId }) {
       fetch("/api/providers", { cache: "no-store" }).then((r) => r.ok ? r.json() : {}),
     ]).then(([poolData, settingsData, providersData]) => {
       if (cancelled) return;
-      setProxyPools(poolData.proxyPools || []);
+      const livePools = (poolData.proxyPools || []).filter(
+        (p) => p?.isActive === true && (!p.testStatus || p.testStatus === "active" || p.testStatus === "working")
+      );
+      setProxyPools(livePools);
       const override = (settingsData.providerStrategies || {})[providerId] || {};
-      // A saved pool id can go stale if the pool was deleted after saving.
-      // Only trust the override when it still resolves to a current option,
-      // otherwise fall back to no proxy so the select never points at nothing.
       const savedPoolId = override.proxyPoolId;
       const poolStillExists =
         savedPoolId === NONE_PROXY_POOL_VALUE ||
-        (poolData.proxyPools || []).some((p) => p.id === savedPoolId);
+        savedPoolId === ALL_POOLS_VALUE ||
+        savedPoolId === "resi-gw-20188" ||
+        livePools.some((p) => p.id === savedPoolId);
       setProxyPoolId(poolStillExists ? savedPoolId : NONE_PROXY_POOL_VALUE);
       setRotateStrategy(override.rotateStrategy || "none");
       if (providersData?.opencodeInstalled !== undefined) {
@@ -48,6 +52,16 @@ export default function NoAuthProxyCard({ providerId }) {
     return () => { cancelled = true; };
   }, [providerId]);
 
+  useEffect(() => {
+    const cancel = loadNoAuthProxyState();
+    const onSynced = () => loadNoAuthProxyState();
+    window.addEventListener("aries:proxy-synced", onSynced);
+    return () => {
+      cancel();
+      window.removeEventListener("aries:proxy-synced", onSynced);
+    };
+  }, [loadNoAuthProxyState]);
+
   const save = useCallback(async (poolId, strategy) => {
     setSaving(true);
     try {
@@ -55,8 +69,11 @@ export default function NoAuthProxyCard({ providerId }) {
       const data = res.ok ? await res.json() : {};
       const current = data.providerStrategies || {};
       const override = { ...(current[providerId] || {}) };
-      if (poolId === NONE_PROXY_POOL_VALUE) delete override.proxyPoolId;
-      else override.proxyPoolId = poolId;
+      if (poolId === NONE_PROXY_POOL_VALUE) {
+        delete override.proxyPoolId;
+      } else {
+        override.proxyPoolId = poolId;
+      }
       if (strategy === "none") delete override.rotateStrategy;
       else override.rotateStrategy = strategy;
       const updated = { ...current };
@@ -90,7 +107,9 @@ export default function NoAuthProxyCard({ providerId }) {
   const isRotation = rotateStrategy !== "none";
 
   const proxyPoolOptions = [
+    { value: ALL_POOLS_VALUE, label: `All Active Pools (Unlimited · ${proxyPools.length} active)` },
     { value: NONE_PROXY_POOL_VALUE, label: "None (direct / unproxied)" },
+    ...(proxyPoolId === "resi-gw-20188" ? [{ value: "resi-gw-20188", label: "Residential Gateway (127.0.0.1:20188)" }] : []),
     ...proxyPools.map((pool) => ({ value: pool.id, label: pool.name })),
   ];
 
@@ -108,6 +127,33 @@ export default function NoAuthProxyCard({ providerId }) {
         </div>
         {savedFlash && <Badge variant="success" size="sm">Saved</Badge>}
       </div>
+
+      {onSyncProxy && onSyncWarp && (
+        <div className="flex flex-col sm:flex-row sm:items-center gap-2 mb-4">
+          <Button
+            size="sm"
+            variant="outline"
+            icon="lan"
+            onClick={onSyncProxy}
+            disabled={!!syncing}
+            className="w-full sm:w-auto bg-blue-500/10 text-blue-600 dark:text-blue-400 border-blue-500/30 hover:bg-blue-500/20"
+            title="Verify live residential proxies (harvest more if low) and bind to this provider"
+          >
+            {syncing === "proxy" ? "Importing Proxy..." : "Import Proxy"}
+          </Button>
+          <Button
+            size="sm"
+            variant="outline"
+            icon="cloud_sync"
+            onClick={onSyncWarp}
+            disabled={!!syncing}
+            className="w-full sm:w-auto bg-purple-500/10 text-purple-600 dark:text-purple-400 border-purple-500/30 hover:bg-purple-500/20"
+            title="Verify fresh live Cloudflare WARP identity and bind it to this provider"
+          >
+            {syncing === "warp" ? "Refreshing WARP..." : "Refresh WARP IP"}
+          </Button>
+        </div>
+      )}
 
       <div className="space-y-4">
         <Select
@@ -144,4 +190,7 @@ export default function NoAuthProxyCard({ providerId }) {
 
 NoAuthProxyCard.propTypes = {
   providerId: PropTypes.string.isRequired,
+  onSyncProxy: PropTypes.func,
+  onSyncWarp: PropTypes.func,
+  syncing: PropTypes.string,
 };

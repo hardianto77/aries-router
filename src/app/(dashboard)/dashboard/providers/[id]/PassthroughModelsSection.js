@@ -19,9 +19,9 @@ function PassthroughModelRow({ modelId, fullModel, copied, onCopy, onDeleteAlias
     : undefined;
 
   return (
-    <div className={`flex items-center gap-3 p-3 rounded-lg border ${borderColor} hover:bg-sidebar/50`}>
+    <div className={`flex h-full w-full min-w-0 items-center gap-3 p-3 rounded-lg border ${borderColor} hover:bg-sidebar/50`}>
       <span
-        className="material-symbols-outlined text-base text-text-muted"
+        className="material-symbols-outlined shrink-0 text-base text-text-muted"
         style={iconColor ? { color: iconColor } : undefined}
       >
         {testStatus === "ok" ? "check_circle" : testStatus === "error" ? "cancel" : "smart_toy"}
@@ -33,8 +33,8 @@ function PassthroughModelRow({ modelId, fullModel, copied, onCopy, onDeleteAlias
           <ModelTierBadge model={modelId} />
         </div>
 
-        <div className="flex items-center gap-1 mt-1">
-        <code className="text-xs text-text-muted font-mono bg-sidebar px-1.5 py-0.5 rounded">{fullModel}</code>
+        <div className="flex items-center gap-1 mt-1 min-w-0">
+        <code className="text-xs text-text-muted font-mono bg-sidebar px-1.5 py-0.5 rounded truncate max-w-full">{fullModel}</code>
           <button
             onClick={() => onCopy(fullModel, `model-${modelId}`)}
             title={copied === `model-${modelId}` ? "Copied" : "Copy"}
@@ -124,8 +124,8 @@ export default function PassthroughModelsSection({ providerAlias, modelAliases, 
       </p>
 
       {/* Add new model */}
-      <div className="flex items-end gap-2">
-        <div className="flex-1">
+      <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
+        <div className="flex-1 min-w-0">
           <label htmlFor="new-model-input" className="text-xs text-text-muted mb-1 block">Model ID (from OpenRouter)</label>
           <input
             id="new-model-input"
@@ -137,14 +137,14 @@ export default function PassthroughModelsSection({ providerAlias, modelAliases, 
             className="w-full px-3 py-2 text-sm border border-border rounded-lg bg-background focus:outline-none focus:border-primary"
           />
         </div>
-        <Button size="sm" icon="add" onClick={handleAdd} disabled={!newModel.trim() || adding}>
+        <Button size="sm" icon="add" onClick={handleAdd} disabled={!newModel.trim() || adding} className="w-full sm:w-auto">
           {adding ? "Adding..." : "Add"}
         </Button>
       </div>
 
       {/* Models list */}
       {allModels.length > 0 && (
-        <div className="flex flex-col gap-3">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
           {allModels.map(({ id, fullModel, alias, source }) => (
             <PassthroughModelRow
               key={`${source}-${fullModel}`}

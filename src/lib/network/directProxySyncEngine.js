@@ -3,9 +3,9 @@
  * directProxySyncEngine.js
  * 
  * Modul Engine Bundle Terintegrasi untuk Aries Router:
- * - Sinkronisasi otomatis Pure-Residential IP Fresh (:20188 / residential_fresh_pool.json).
+ * - Automated Pure-Residential Fresh IP synchronization (:20188 / residential_fresh_pool.json).
  * - Binding murni 1-on-1 direct proxy (`connectionProxyUrl`), TANPA group proxy pool (`proxyPoolId = null`).
- * - Monitoring & Auto-replace instan jika mendeteksi proxy/WARP yang mati/unreachable.
+ * - Monitoring and instant auto-replacement when dead/unreachable proxy or WARP is detected.
  * - Terintegrasi langsung dengan SQLite `providerConnections` dan database adapter Aries.
  */
 
@@ -21,9 +21,9 @@ const PYTHON_SCRIPT = "/opt/aries-router/scripts/sync_direct_proxies.py";
  * Menjalankan proses sinkronisasi direct proxy 1-on-1.
  * 
  * @param {Object} options
- * @param {string} [options.provider] - Target provider (e.g. 'glm', 'openai', atau kosong untuk semua)
+ * @param {string} [options.provider] - Target provider (e.g., 'glm', 'openai', or empty for all)
  * @param {boolean} [options.rotateWarp=true] - Memicu rotasi egress IP WARP
- * @param {boolean} [options.allRotate=false] - Rotasi seluruh proxy tanpa mengecek status hidup
+ * @param {boolean} [options.allRotate=false] - Rotate proxies even without liveness precheck
  * @returns {Promise<Object>} Hasil sinkronisasi
  */
 export async function executeDirectProxySync(options = {}) {

@@ -52,6 +52,8 @@ def main():
             pass
         pid = d.get("proxyPoolId")
         curl = d.get("connectionProxyUrl")
+        if (d.get("connectionProxyUrl") == "socks5://127.0.0.1:40000") or ((d.get("providerSpecificData") or {}).get("connectionProxyUrl") == "socks5://127.0.0.1:40000"):
+            continue  # WARP-protected: keep as-is
         bad = False
         if pid and (pid not in pool_alive or not pool_alive[pid]):
             bad = True
@@ -113,6 +115,8 @@ def main():
     verified.sort(key=lambda x: pool_meta[x[0]].get("latencyMs") or 9999)
     assigned = 0
     for cid, name, d, ia in needs:
+        if (d.get("connectionProxyUrl") == "socks5://127.0.0.1:40000") or ((d.get("providerSpecificData") or {}).get("connectionProxyUrl") == "socks5://127.0.0.1:40000"):
+            continue  # WARP-protected
         pick = min(verified, key=lambda p: used.get(p[0], 0))
         pid, j = pick
         d["connectionProxyEnabled"] = True

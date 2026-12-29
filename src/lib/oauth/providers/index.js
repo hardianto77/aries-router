@@ -6,11 +6,13 @@ import { extractCodexAccountInfo, fetchKiroProfileArn } from "../providerHelpers
 
 import claude from "./claude.js";
 import codex from "./codex.js";
+import chatgpt from "./chatgpt.js";
 import xai from "./xai.js";
 import grokCli from "./grok-cli.js";
 import muse from "./muse.js";
 import geminiCli from "./gemini-cli.js";
 import antigravity from "./antigravity.js";
+import googleAiPlan from "./google-ai-plan.js";
 import iflow from "./iflow.js";
 import qoder from "./qoder.js";
 import qoderCn from "./qoder-cn.js";
@@ -35,16 +37,19 @@ import minimaxCodeGlobal from "./minimax-code-global.js";
 import nous from "./nous.js";
 import freepi from "./freepi.js";
 import jetbrains from "./jetbrains.js";
+import opencodeConsole from "./opencode-console.js";
 
 // Provider configurations
 const PROVIDERS = {
   claude,
   codex,
+  chatgpt,
   xai,
   "grok-cli": grokCli,
   muse,
   "gemini-cli": geminiCli,
   antigravity,
+  "google-ai-plan": googleAiPlan,
   iflow,
   qoder,
   "qoder-cn": qoderCn,
@@ -69,6 +74,9 @@ const PROVIDERS = {
   nous,
   freepi,
   jetbrains,
+  // Go and Zen bill through the same OpenCode Console account.
+  "opencode-go": opencodeConsole,
+  "opencode-zen": opencodeConsole,
 };
 
 export { PROVIDERS };
@@ -137,6 +145,8 @@ export async function generateAuthData(providerName, redirectUri, meta) {
     // (exchangeTokens re-runs prepareConfig, which would otherwise mint a
     // different one). Absent for every other provider - purely additive.
     ...(config.systemId ? { systemId: config.systemId } : {}),
+    // ChatGPT: the nonce binds the ID token to this attempt.
+    ...(config.nonce ? { nonce: config.nonce } : {}),
   };
 }
 

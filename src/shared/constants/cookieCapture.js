@@ -1,4 +1,4 @@
-// Cookie auto-capture metadata - generalizes the Felo capture system to every
+// Cookie auto-capture metadata — generalizes the Felo capture system to every
 // webCookie provider whose auth is a browser session.
 //
 // The capture button reads the user's logged-in session straight from their
@@ -8,27 +8,43 @@
 // executor accepts.
 //
 // Fields:
-//   label             - button label ("Capture from …")
-//   domains           - origins to open + read cookies from
-//   cookies           - named cookies to include (default output: `name=value; …`)
-//   fullCookieHeader  - include the ENTIRE cookie jar for the domain instead
-//   localStorage      - localStorage keys to read (e.g. deepseek userToken)
-//   authorization     - capture the `Authorization` header from API requests
-//   mode: "bare"      - output just the primary value instead of `name=value`
+//   label             — button label ("Capture from …")
+//   domains           — origins to open + read cookies from
+//   cookies           — named cookies to include (default output: `name=value; …`)
+//   fullCookieHeader  — include the ENTIRE cookie jar for the domain instead
+//   localStorage      — localStorage keys to read (e.g. deepseek userToken)
+//   authorization     — capture the `Authorization` header from API requests
+//   mode: "bare"      — output just the primary value instead of `name=value`
 //
 // Note: felo-web intentionally keeps its own dedicated capture (route +
-// profile badge) - do not add it here.
+// profile badge) — do not add it here.
 
 export const COOKIE_CAPTURE = {
-  "gemini-web": {
-    label: "Capture from Gemini",
-    domains: ["gemini.google.com"],
-    cookies: ["__Secure-1PSID", "__Secure-1PSIDTS"],
+  "chatgpt-web": {
+    label: "Capture from ChatGPT",
+    domains: ["chatgpt.com"],
+    cookies: ["__Secure-next-auth.session-token"],
   },
   "claude-web": {
     label: "Capture from Claude",
     domains: ["claude.ai"],
     cookies: ["sessionKey", "cf_clearance"],
+  },
+  "gemini-web": {
+    label: "Capture from Gemini",
+    domains: ["gemini.google.com"],
+    cookies: ["__Secure-1PSID", "__Secure-1PSIDTS", "__Secure-1PSIDCC"],
+  },
+  "deepseek-web": {
+    label: "Capture from DeepSeek",
+    domains: ["chat.deepseek.com"],
+    localStorage: ["userToken"],
+    mode: "bare",
+  },
+  "kimi-web": {
+    label: "Capture from Kimi",
+    domains: ["www.kimi.com"],
+    cookies: ["kimi-auth"],
   },
   "grok-web": {
     label: "Capture from Grok",
@@ -89,16 +105,16 @@ export const COOKIE_CAPTURE = {
     authorization: true,
     mode: "bare",
   },
-  "deepseek-web": {
-    label: "Capture from DeepSeek",
-    domains: ["chat.deepseek.com"],
-    localStorage: ["userToken"],
-    mode: "bare",
-  },
   "inxorastudio-web": {
     label: "Capture from Inxora Studio",
     domains: ["labs.inxorastudio.com"],
     authorization: true,
+    mode: "bare",
+  },
+  "zai-web": {
+    label: "Capture from Z.ai",
+    domains: ["chat.z.ai"],
+    localStorage: ["token"],
     mode: "bare",
   },
   "doubao-web": {

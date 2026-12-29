@@ -1,20 +1,21 @@
 "use client";
 
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef, memo } from "react";
 import { createPortal } from "react-dom";
 import { getStatusVariant as getConnectionStatusVariant } from "@/shared/utils/connectionStatus";
 import PropTypes from "prop-types";
 import { Badge, Toggle, Tooltip } from "@/shared/components";
+import { extractConnectionTier, getTierBadgeVariant } from "@/shared/utils/accountTier";
 import CooldownTimer from "./CooldownTimer";
 
-export default function ConnectionRow({ connection, proxyPools, isOAuth, isFirst, isLast, onMoveUp, onMoveDown, onToggleActive, onUpdateProxy, onEdit, onDelete, oneByOneStatus = null, autoPing = null }) {
+function ConnectionRow({ connection, proxyPools, proxyPoolMap: sharedProxyPoolMap = null, isOAuth, isFirst, isLast, onMoveUp, onMoveDown, onToggleActive, onUpdateProxy, onEdit, onDelete, oneByOneStatus = null, autoPing = null }) {
   const [showProxyDropdown, setShowProxyDropdown] = useState(false);
   const [updatingProxy, setUpdatingProxy] = useState(false);
   const proxyDropdownRef = useRef(null);
   const proxyBtnRef = useRef(null);
   const [proxyDropdownStyle, setProxyDropdownStyle] = useState(null);
 
-  const proxyPoolMap = new Map((proxyPools || []).map((pool) => [pool.id, pool]));
+  const proxyPoolMap = sharedProxyPoolMap || new Map((proxyPools || []).map((pool) => [pool.id, pool]));
   const boundProxyPoolId = connection.providerSpecificData?.proxyPoolId || null;
   const boundProxyPool = boundProxyPoolId ? proxyPoolMap.get(boundProxyPoolId) : null;
   const hasLegacyProxy = connection.providerSpecificData?.connectionProxyEnabled === true && !!connection.providerSpecificData?.connectionProxyUrl;
@@ -130,6 +131,7 @@ export default function ConnectionRow({ connection, proxyPools, isOAuth, isFirst
   const isLeaseConnection = rowAuthType === "mcode-lease";
   const authIcon = isLeaseConnection ? "desktop_windows" : isCookieConnection ? "cookie" : isOAuthConnection ? "lock" : "key";
   const authLabel = isLeaseConnection ? "Desktop Lease" : isOAuthConnection ? "OAuth" : isCookieConnection ? "Cookie" : "API Key";
+  const accountTier = extractConnectionTier(connection);
   const displayName = connection.name?.trim()
     || connection.email?.trim()
     || connection.displayName?.trim()
@@ -226,6 +228,11 @@ export default function ConnectionRow({ connection, proxyPools, isOAuth, isFirst
             <Badge variant="default" size="sm">
               {authLabel}
             </Badge>
+            {accountTier && (
+              <Badge variant={getTierBadgeVariant(accountTier)} size="sm" title={`Account plan: ${accountTier.label}`}>
+                {accountTier.label}
+              </Badge>
+            )}
             {hasAnyProxy && (
               <Badge variant={proxyBadgeVariant} size="sm">
                 {proxyBadgeLabel}
@@ -267,7 +274,7 @@ export default function ConnectionRow({ connection, proxyPools, isOAuth, isFirst
         </div>
       </div>
       <div className="flex w-full items-center justify-between gap-2 sm:w-auto sm:justify-end">
-        <div className="grid flex-1 grid-cols-3 gap-1 sm:flex sm:flex-none">
+        <div className={`grid flex-1 gap-1 sm:flex sm:flex-none ${autoPing ? "grid-cols-4" : "grid-cols-3"}`}>
           {/* Proxy button with inline dropdown — always visible so it never disappears */}
           {true && (
             <div>
@@ -381,3 +388,5 @@ ConnectionRow.propTypes = {
     onConfigure: PropTypes.func,
   }),
 };
+
+export default memo(ConnectionRow);

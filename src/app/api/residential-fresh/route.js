@@ -4,7 +4,8 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { ProxyAgent, fetch as undiciFetch } from "undici";
 import { getProviderConnections, getProxyPools, updateProviderConnection, updateProxyPool, deleteProxyPools } from "@/models";
-import { pruneAndVerifyHarvestedPools, syncHarvestedToResidentialFiles, distributeHarvestedFairlyToProviders } from "@/lib/network/harvestCore.js";
+import { pruneAndVerifyHarvestedPools, syncHarvestedToResidentialFiles } from "@/lib/network/harvestCore.js";
+import { syncAllProvidersWithLivePools, formatDistributionSummary } from "@/lib/network/providerProxySync.js";
 
 const run = promisify(execFile);
 export const dynamic = "force-dynamic";
@@ -231,21 +232,22 @@ export async function POST(request) {
 
   if (action === "refresh" || action === "scan-sources") {
     try {
-      const pruneStats = await pruneAndVerifyHarvestedPools({
-        getProxyPools,
-        updateProxyPool,
-        deleteProxyPools,
-        getProviderConnections,
-        strictNoProxyFlag: true,
-      });
+      // owner request (2026-12-04): auto-prune DISABLED. Pools are never deleted
+      // on refresh; only an explicit body.prune === true triggers verification.
+      const pruneStats = body.prune === true
+        ? await pruneAndVerifyHarvestedPools({
+            getProxyPools,
+            updateProxyPool,
+            deleteProxyPools,
+            getProviderConnections,
+            strictNoProxyFlag: body.strictNoProxyFlag === true,
+            deleteDeadImmediate: true,
+          })
+        : { checked: 0, kept: await getProxyPools().then((p) => p.filter((x) => x.isActive !== false).length), deleted: 0, datacenterBlocked: 0 };
       const currentPools = await getProxyPools();
       syncHarvestedToResidentialFiles(currentPools);
-      const distStats = await distributeHarvestedFairlyToProviders({
-        getProxyPools,
-        getProviderConnections,
-        updateProviderConnection,
-      });
-      if (pruneStats.kept < 3) {
+      const distStats = await syncAllProvidersWithLivePools({ verifyLive: true });
+      if (currentPools.filter((p) => p.isActive !== false).length < 3) {
         // Trigger fresh background Python harvest only if pool is critically low
         run("/usr/bin/python3", [REFRESH_PY], { timeout: 90000 }).catch(() => {});
       }
@@ -260,7 +262,7 @@ export async function POST(request) {
         success: true,
         action,
         stats,
-        message: `Verified ${stats.verifiedResidential} pure-residential IP(s) via Proxy Harvest (blocked ${stats.datacenterBlocked} datacenter) · fairly bound ${distStats.totalExternalConnections} conns across ${stats.activeProviders} providers (0 group pools).`,
+        message: `Pool kept as-is (no auto-prune) · ${stats.verifiedResidential} active pool(s) · fairly bound ${distStats.totalExternalConnections} conns across ${stats.activeProviders} providers (0 group pools).`,
       });
     } catch (e) {
       return NextResponse.json({ success: false, error: String(e?.message || e).slice(0, 200) }, { status: 500 });

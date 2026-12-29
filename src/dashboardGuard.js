@@ -35,6 +35,7 @@ const PUBLIC_API_PATHS = [
   // is checked inside the route (password session only).
   "/api/theme",
   "/api/settings/require-login",
+  "/api/public",
 ];
 
 // Public top-level prefixes (LLM API endpoints with their own API key auth).
@@ -298,13 +299,11 @@ export async function proxy(request) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
-  // Protect all dashboard routes
+  // Protect all dashboard routes — strictly Admin (password/SSO session) only.
   if (pathname.startsWith("/dashboard")) {
-    // A key-signed session never reaches a page its permissions do not cover, even
-    // when login is turned off, and lands on the first page it is allowed to open.
-    if (apiKeySession && !canOpenPage(pathname, apiKeySession.permissions)) {
-      const landing = firstAllowedPage(apiKeySession.permissions);
-      return NextResponse.redirect(toRedirectUrl(landing || "/login", request));
+    // API key sessions are never allowed into the admin dashboard; send them to public usage.
+    if (apiKeySession) {
+      return NextResponse.redirect(toRedirectUrl("/public/usage", request));
     }
 
     let requireLogin = true;
@@ -330,8 +329,7 @@ export async function proxy(request) {
       // On error, keep defaults (require login, block tunnel)
     }
 
-    // If login not required, allow through
-    if (!requireLogin) return NextResponse.next();
+    // Dashboard is admin-only: require a valid admin session even when public endpoints are open.
 
     // Verify JWT token
     const token = request.cookies.get("auth_token")?.value;
@@ -346,9 +344,9 @@ export async function proxy(request) {
     return NextResponse.redirect(toRedirectUrl("/login", request));
   }
 
-  // Redirect / to /dashboard if logged in, or /dashboard if it's the root
+  // Root / serves the public homepage (uptime status & usage portal entry).
   if (pathname === "/") {
-    return NextResponse.redirect(toRedirectUrl("/dashboard", request));
+    return NextResponse.next();
   }
 
   return NextResponse.next();

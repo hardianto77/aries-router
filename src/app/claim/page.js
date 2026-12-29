@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useEffect, useRef } from "react";
-import LogoMark from "@/shared/components/LogoMark";
+import PublicShell from "../public/components/PublicShell";
 
 function formatTokenLimit(n) {
   const v = Number(n);
@@ -612,7 +612,7 @@ export default function ClaimPage() {
 
       const data = await res.json();
       if (!res.ok) {
-        setError(data.error || "Gagal mengklaim voucher pass.");
+        setError(data.error || "Failed to claim pass voucher.");
         loadSecurityChallenge(targetCode, true);
         if (typeof window !== "undefined" && window.turnstile && turnstileWidgetId.current) {
           try { window.turnstile.reset(turnstileWidgetId.current); } catch {}
@@ -644,32 +644,11 @@ export default function ClaimPage() {
   };
 
   return (
-    <div className="min-h-screen bg-bg text-text-main flex flex-col justify-between selection:bg-primary/25 selection:text-white font-sans antialiased">
-      {/* Hairline grid background */}
-      <div className="fixed inset-0 pointer-events-none bg-[radial-gradient(var(--color-border)_1px,transparent_1px)] [background-size:16px_16px] opacity-40" />
-
-      {/* Top Console Bar */}
-      <header className="relative z-10 flex h-13 w-full items-center justify-between border-b border-border bg-surface px-4 sm:px-8">
-        <div className="flex items-center gap-3">
-          <div className="flex size-7 items-center justify-center rounded-[5px] border border-primary/40 bg-surface-2 shrink-0 shadow-xs overflow-hidden p-0.5">
-            <LogoMark className="size-full" />
-          </div>
-          <div className="flex items-center gap-2">
-            <span className="font-mono text-xs font-bold tracking-wider text-text-main">ARIES ROUTER</span>
-            <span className="text-border">/</span>
-            <span className="font-mono text-[11px] text-text-muted uppercase tracking-wider">Developer Access Portal</span>
-          </div>
-        </div>
-
-        <div className="flex items-center gap-2 text-[11px] font-mono text-text-muted">
-          <span className="inline-block size-1.5 rounded-full bg-emerald-500" />
-          <span>GATEWAY ONLINE</span>
-        </div>
-      </header>
-
-      {/* Main Terminal Frame */}
-      <main className="relative z-10 flex-1 flex items-center justify-center p-4 sm:p-6">
-        <div className="w-full max-w-xl">
+    <PublicShell activeTab="claim" subtitle="claim voucher" >
+      <div className="relative flex flex-col items-center justify-center py-2 sm:py-6">
+        {/* Subtle hairline dot grid inside content area */}
+        <div className="pointer-events-none fixed inset-0 z-0 bg-[radial-gradient(var(--color-border)_1px,transparent_1px)] [background-size:16px_16px] opacity-30" />
+        <div className="relative z-10 w-full max-w-xl">
           {!result ? (
             /* Intended Claim Container */
             <div className="rounded-[6px] border border-border bg-surface p-6 sm:p-7 shadow-[var(--shadow-elev)] space-y-5">
@@ -690,8 +669,8 @@ export default function ClaimPage() {
               {faucetInfo && (
                 <div className="rounded-[6px] border border-border bg-surface-2 p-3.5 space-y-2.5">
                   <div className="flex items-center justify-between">
-                    <span className="rounded-[3px] bg-surface px-2 py-0.5 font-mono text-[10px] font-bold text-text-main border border-border">
-                      {faucetInfo.isCustomCode ? `VOUCHER: ${faucetInfo.code}` : "PUBLIC FAUCET (BANSOS)"}
+                    <span className="font-mono text-[11px] font-semibold text-text-main">
+                      {faucetInfo.isCustomCode ? `Voucher: ${faucetInfo.code}` : "Public Faucet"}
                     </span>
                     <span className="font-mono text-[11px] text-emerald-500 font-semibold">
                       {faucetInfo.remainingClaims} slots remaining
@@ -783,7 +762,7 @@ export default function ClaimPage() {
                       />
                       <input
                         type="text"
-                        placeholder="Hitung jawaban..."
+                        placeholder="Enter answer..."
                         value={captchaInput}
                         onChange={(e) => setCaptchaInput(e.target.value)}
                         className="flex-1 rounded-[5px] border border-border bg-surface-2 px-3.5 py-2.5 font-mono text-xs text-text-main placeholder:text-text-muted focus:border-primary focus:outline-none"
@@ -792,7 +771,7 @@ export default function ClaimPage() {
                   </div>
                 ) : (
                   <div className="text-center py-2 text-xs text-text-muted font-mono">
-                    Memuat verifikasi captcha...
+                    Loading captcha verification...
                   </div>
                 )}
 
@@ -802,11 +781,11 @@ export default function ClaimPage() {
                   className="w-full rounded-[5px] bg-primary py-2.5 text-xs font-semibold text-white shadow-xs hover:bg-primary/90 active:scale-[0.99] disabled:opacity-50 transition-all flex items-center justify-center gap-2 cursor-pointer mt-2"
                 >
                   {loading ? (
-                    <span className="font-mono">Memverifikasi & Menerbitkan Key...</span>
+                    <span className="font-mono">Verifying & Provisioning Key...</span>
                   ) : (
                     <>
                       <span className="material-symbols-outlined text-[16px]">key_vertical</span>
-                      <span>Klaim API Key Sekarang</span>
+                      <span>Claim API Key</span>
                     </>
                   )}
                 </button>
@@ -829,7 +808,7 @@ export default function ClaimPage() {
                   }}
                   className="text-[11px] font-mono text-text-muted hover:text-primary transition-colors cursor-pointer"
                 >
-                  [Reset Cookie & Sesi]
+                  Reset session
                 </button>
               </div>
             </div>
@@ -841,8 +820,9 @@ export default function ClaimPage() {
                   <h2 className="text-base font-bold text-text-main">Credential Provisioned</h2>
                   <p className="text-xs text-text-muted mt-0.5">Copy this API key now. It is permanently active for your allocated quota.</p>
                 </div>
-                <span className="rounded-[3px] bg-emerald-500/15 border border-emerald-500/30 px-2 py-0.5 text-[10px] font-mono text-emerald-500 font-bold">
-                  ACTIVE
+                <span className="inline-flex items-center gap-1.5 text-[11px] font-mono text-success font-medium">
+                  <span className="size-1.5 rounded-full bg-success" />
+                  Active
                 </span>
               </div>
 
@@ -961,26 +941,26 @@ export default function ClaimPage() {
 
                 {activeSnippetTab === "cursor" && (
                   <div className="rounded-[5px] border border-border bg-surface-2 p-3 space-y-2 text-xs font-mono">
-                    <div className="flex justify-between bg-surface p-2 rounded border border-border">
-                      <span className="text-text-muted">Base URL:</span>
-                      <span className="text-text-main select-all">{result.baseUrl}</span>
+                    <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 bg-surface p-2.5 rounded border border-border min-w-0">
+                      <span className="text-text-muted shrink-0">Base URL:</span>
+                      <span className="text-text-main select-all break-all sm:text-right">{result.baseUrl}</span>
                     </div>
-                    <div className="flex justify-between bg-surface p-2 rounded border border-border">
-                      <span className="text-text-muted">API Key:</span>
-                      <span className="text-text-main select-all">{result.apiKey}</span>
+                    <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 bg-surface p-2.5 rounded border border-border min-w-0">
+                      <span className="text-text-muted shrink-0">API Key:</span>
+                      <span className="text-text-main select-all break-all sm:text-right">{result.apiKey}</span>
                     </div>
                   </div>
                 )}
 
                 {activeSnippetTab === "cline" && (
                   <div className="rounded-[5px] border border-border bg-surface-2 p-3 space-y-2 text-xs font-mono">
-                    <div className="flex justify-between bg-surface p-2 rounded border border-border">
-                      <span className="text-text-muted">Base URL:</span>
-                      <span className="text-text-main select-all">{result.baseUrl}</span>
+                    <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 bg-surface p-2.5 rounded border border-border min-w-0">
+                      <span className="text-text-muted shrink-0">Base URL:</span>
+                      <span className="text-text-main select-all break-all sm:text-right">{result.baseUrl}</span>
                     </div>
-                    <div className="flex justify-between bg-surface p-2 rounded border border-border">
-                      <span className="text-text-muted">API Key:</span>
-                      <span className="text-text-main select-all">{result.apiKey}</span>
+                    <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 bg-surface p-2.5 rounded border border-border min-w-0">
+                      <span className="text-text-muted shrink-0">API Key:</span>
+                      <span className="text-text-main select-all break-all sm:text-right">{result.apiKey}</span>
                     </div>
                   </div>
                 )}
@@ -998,18 +978,13 @@ export default function ClaimPage() {
                   }}
                   className="text-xs font-mono text-primary hover:underline transition-colors cursor-pointer font-semibold"
                 >
-                  Klaim Voucher Lain / Reset Kuki
+                  Claim another voucher
                 </button>
               </div>
             </div>
           )}
         </div>
-      </main>
-
-      {/* Footer */}
-      <footer className="relative z-10 border-t border-border bg-surface py-3 px-4 text-center text-[11px] text-text-muted font-mono">
-        (c) 2026 Aries Router Infrastructure - High-Performance AI Gateway
-      </footer>
-    </div>
+      </div>
+    </PublicShell>
   );
 }

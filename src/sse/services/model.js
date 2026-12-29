@@ -108,6 +108,12 @@ export async function getModelInfo(modelStr, studioHops = 0) {
         };
       }
     }
+    if (!RESERVED_PROVIDER_PREFIXES.has(parsed.providerAlias)) {
+      const slashedCombo = await getComboByName(requested);
+      if (slashedCombo) {
+        return { provider: null, model: requested };
+      }
+    }
     return {
       provider: parsed.provider,
       model: parsed.model
@@ -147,9 +153,9 @@ export async function getModelInfo(modelStr, studioHops = 0) {
  * Check if model is a combo and get models list
  * @returns {Promise<string[]|null>} Array of models or null if not a combo
  */
-export async function getComboModels(modelStr) {
-  // Only check if it's not in provider/model format
-  if (modelStr.includes("/")) return null;
+export async function getComboModels(modelStr, allowSlashed = false) {
+  // Only check if it's not in provider/model format unless caller resolved a slashed combo
+  if (!allowSlashed && modelStr.includes("/")) return null;
 
   const combo = await getComboByName(modelStr);
   if (combo && combo.models && combo.models.length > 0) {

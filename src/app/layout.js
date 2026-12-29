@@ -1,4 +1,4 @@
-import { Inter } from "next/font/google";
+import { Inter, JetBrains_Mono } from "next/font/google";
 import { GoogleAnalytics } from "@next/third-parties/google";
 import "./globals.css";
 import { ThemeProvider } from "@/shared/components/ThemeProvider";
@@ -12,48 +12,56 @@ initConsoleLogCapture();
 
 const inter = Inter({
   subsets: ["latin"],
+  weight: ["400", "500", "600", "700"],
+  display: "swap",
   variable: "--font-inter",
 });
 
+const jetbrainsMono = JetBrains_Mono({
+  subsets: ["latin"],
+  weight: ["400", "500", "600"],
+  display: "swap",
+  variable: "--font-jetbrains-mono",
+});
+
 export const metadata = {
-  title: "Aries - AI Infrastructure Management",
+  title: "Aries Router - AI Infrastructure Management",
   description: "One endpoint for all your AI providers. Manage keys, monitor usage, and scale effortlessly.",
   icons: {
     icon: [
-      { url: "/favicon.svg", type: "image/svg+xml" },
+      { url: "/favicon.png", sizes: "64x64", type: "image/png" },
+      { url: "/favicon-32x32.png", sizes: "32x32", type: "image/png" },
+      { url: "/favicon-16x16.png", sizes: "16x16", type: "image/png" },
       { url: "/favicon.ico", sizes: "48x48" },
+      { url: "/favicon.svg", type: "image/svg+xml" },
     ],
-    shortcut: "/favicon.svg",
+    shortcut: "/favicon.png",
     apple: "/apple-touch-icon.png",
   },
 };
 
 export const viewport = {
-  themeColor: "#0a0a0a",
+  themeColor: "#0b0705",
 };
 
 export default function RootLayout({ children }) {
   return (
-    <html lang="en" suppressHydrationWarning>
+    <html lang="en" className={`dark glass ${inter.variable} ${jetbrainsMono.variable}`} suppressHydrationWarning>
       <head>
-        {/* Apply persisted theme before first paint (Seren) */}
+        <link rel="preload" href="/fonts/material-symbols-subset.woff2" as="font" type="font/woff2" crossOrigin="anonymous" />
+        {/* Apply persisted Aries theme before first paint (defaults to glass) */}
         <script
           dangerouslySetInnerHTML={{
-            __html: `try{var s=JSON.parse(localStorage.getItem('theme')||'null');var t=s&&s.state&&s.state.theme;document.documentElement.classList.add('dark');if(t==='glass')document.documentElement.classList.add('glass');else if(t==='pop')document.documentElement.classList.add('pop');else if(t==='marine')document.documentElement.classList.add('marine')}catch(e){document.documentElement.classList.add('dark')}`,
+            __html: `try{var t=localStorage.getItem('aries-theme')||'glass';var r=document.documentElement;r.classList.add('dark');r.classList.toggle('glass',t==='glass');r.classList.toggle('pop',t==='pop');r.classList.toggle('marine',t==='marine')}catch(e){document.documentElement.classList.add('dark','glass')}`,
           }}
         />
         <script
           dangerouslySetInnerHTML={{
-            /* Reveal icon glyphs once the icon font is usable. document.fonts.ready
-               settles when font loading is idle, which is later and more reliable
-               than a single load() callback (that one can resolve before the woff2
-               is decoded). setTimeout is the backstop: icons must never stay at
-               opacity 0 just because the font request was slow or failed. */
             __html: `var d=document,r=d.documentElement;r.classList.add('fonts-loading');var f=function(){r.classList.add('fonts-loaded');r.classList.remove('fonts-loading')};if(d.fonts&&d.fonts.ready){d.fonts.ready.then(f).catch(f);setTimeout(f,1500)}else{f()}`,
           }}
         />
       </head>
-      <body className={`${inter.variable} font-sans antialiased`}>
+      <body className="font-sans antialiased overflow-x-clip bg-bg text-text-main">
         <ThemeProvider>
           <RuntimeI18nProvider>
             {children}

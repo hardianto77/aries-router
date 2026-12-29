@@ -193,7 +193,7 @@ export default function Sidebar({ onClose }) {
         <div className="px-6 py-4 flex flex-col gap-2">
           <Link href="/dashboard" className="flex items-center gap-3">
             <img
-              src="/favicon.svg"
+              src="/logo.png"
               alt="Aries"
               className="size-9 rounded-[10px] shadow-[var(--shadow-warm)] ring-1 ring-brand-500/30"
               width={36}

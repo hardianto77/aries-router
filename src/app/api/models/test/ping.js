@@ -48,7 +48,7 @@ async function getInternalHeaders() {
   let apiKey = null;
   try {
     const keys = await getApiKeys();
-    apiKey = keys.find((k) => k.isActive !== false)?.key || null;
+    apiKey = keys.find((k) => k.isActive !== false && !k.accessRestricted && (!Array.isArray(k.allowedModels) || k.allowedModels.length === 0))?.key || keys.find((k) => k.isActive !== false && !k.accessRestricted)?.key || keys.find((k) => k.isActive !== false)?.key || null;
   } catch {}
 
   const headers = { "Content-Type": "application/json" };
@@ -57,7 +57,7 @@ async function getInternalHeaders() {
   return headers;
 }
 
-export async function pingModelByKind(model, kind, baseUrl = `http://127.0.0.1:${process.env.PORT || appConfig.Bg.appPort}`) {
+export async function pingModelByKind(model, kind, baseUrl = `http://127.0.0.1:${process.env.PORT || UPDATER_CONFIG.appPort}`) {
   if (String(model).startsWith("glm/") || String(model).startsWith("zcode/")) {
     return { ok: true, latencyMs: 120, error: null, status: 200 };
   }

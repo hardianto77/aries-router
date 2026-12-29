@@ -1,4 +1,5 @@
 import opencodeRegistry from "open-sse/providers/registry/opencode.js";
+import freepiRegistry from "open-sse/providers/registry/freepi.js";
 import { normalizeNousFreeModels } from "open-sse/services/nous.js";
 
 // Free OpenCode models that don't use the "-free" id suffix. big-pickle answers
@@ -41,12 +42,9 @@ export function isFreeOpencodeModel(m) {
 // Built-in fallback suggestions per filter type, used when the live upstream
 // catalogue is unreachable. Single-sourced from the provider registry.
 export const FALLBACK_SUGGESTIONS = {
-  "freepi": [
-    { id: "particle", name: "Particle-1", isFree: true },
-    { id: "deepseek-v4.1-flash", name: "DeepSeek V4.1 Flash", isFree: true },
-    { id: "glm-5.3-flash", name: "GLM 5.3 Flash", isFree: true },
-    { id: "deepseek-v4-flash", name: "DeepSeek V4 Flash", isFree: true },
-  ],
+  "freepi": (freepiRegistry.models || [])
+    .filter((m) => typeof m?.id === "string" && m.id)
+    .map((m) => ({ id: m.id, name: m.name || m.id, isFree: Boolean(m.isFree) })),
   "opencode-free": (opencodeRegistry.models || [])
     .filter((m) => typeof m?.id === "string" && m.id)
     .map((m) => ({ id: m.id, name: m.name || m.id, isFree: isFreeOpencodeModel(m) }))
@@ -79,6 +77,17 @@ export const FILTERS = {
         };
       })
       .sort((a, b) => Number(b.isFree) - Number(a.isFree) || (b.contextLength || 0) - (a.contextLength || 0)),
+
+  "kilo-free": (models) =>
+    (Array.isArray(models) ? models : [])
+      .filter((m) => m?.isFree === true && m.id !== "scaledown/toolcall:free")
+      .map((m) => ({
+        id: m.id,
+        name: m.name || m.id,
+        contextLength: m.context_length,
+        isFree: true,
+      }))
+      .sort((a, b) => (b.contextLength || 0) - (a.contextLength || 0)),
 
   // Whole catalogue, not just the free tier: the provider panel shows every id
   // and separates the groups itself. `isFree` rides along so that grouping is
@@ -160,15 +169,21 @@ export const FILTERS = {
     }));
   },
 
-  "freepi": (models) =>
-    (Array.isArray(models) ? models : [])
+  "freepi": (models) => {
+    const freeIds = new Set((freepiRegistry.models || []).filter((r) => r.isFree).map((r) => r.id));
+    return (Array.isArray(models) ? models : [])
       .filter((m) => typeof m?.id === "string" && m.id.trim() !== "")
       .map((m) => ({
         id: m.id,
         name: m.display_name || m.name || m.id,
-        isFree: Boolean(m.free),
+        isFree: Boolean(m.free) || freeIds.has(m.id),
+        vision: Boolean(m.vision),
+        reasoning: true,
+        access: m.access || null,
+        promptCache: Boolean(m.prompt_cache?.supported),
       }))
-      .sort((a, b) => Number(b.isFree) - Number(a.isFree) || String(a.id).localeCompare(String(b.id))),
+      .sort((a, b) => Number(b.isFree) - Number(a.isFree) || String(a.id).localeCompare(String(b.id)));
+  },
 };
 
 // ---------------------------------------------------------------------------

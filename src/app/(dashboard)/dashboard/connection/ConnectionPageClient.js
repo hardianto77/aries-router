@@ -88,7 +88,7 @@ export default function ConnectionPageClient() {
       addNotification({
         type: "success",
         title: "Settings Saved",
-        message: "Pengaturan koneksi Telegram Bot berhasil disimpan.",
+        message: "Telegram Bot connection settings saved successfully.",
       });
 
       await fetchConfig();
@@ -127,7 +127,7 @@ export default function ConnectionPageClient() {
       addNotification({
         type: "success",
         title: "Connection Verified",
-        message: `Berhasil terhubung ke bot @${json.botInfo?.username} (${json.botInfo?.first_name || "Bot"})`,
+        message: `Successfully connected to bot @${json.botInfo?.username} (${json.botInfo?.first_name || "Bot"})`,
       });
     } catch (err) {
       setConnectionStatus("error");

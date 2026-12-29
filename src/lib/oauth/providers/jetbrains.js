@@ -7,7 +7,7 @@ function parseJwtPayload(token) {
     if (!token || typeof token !== "string") return {};
     const parts = token.split(".");
     if (parts.length < 2) return {};
-    return JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8"));
+    return JSON.parse(Buffer.from(parts[1], "base64").toString("utf8"));
   } catch {
     return {};
   }
@@ -76,53 +76,48 @@ const jetbrains = {
   },
   postExchange: async (tokens) => {
     const idToken = tokens.id_token;
-    if (!idToken) {
-      throw new Error("JetBrains OAuth response missing id_token");
-    }
+    if (!idToken) return null;
 
     let licenseId = null;
     let grazieJwt = null;
 
-    const liteRes = await fetch(`${AI_BASE}/auth/jetbrains-jwt/license/obtain/grazie-lite`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${idToken}`,
-        "Content-Type": "application/json",
-        Accept: "application/json",
-      },
-      body: "{}",
-      signal: AbortSignal.timeout(15000),
-    });
-
-    if (!liteRes.ok) {
-      const errText = await liteRes.text().catch(() => "");
-      throw new Error(`JetBrains Grazie-Lite license exchange failed (${liteRes.status}): ${errText.slice(0, 200)}`);
-    }
-
-    const liteJson = await liteRes.json();
-    licenseId = liteJson.license?.licenseId || null;
-    grazieJwt = liteJson.token || null;
-
-    if (!grazieJwt && licenseId) {
-      const pRes = await fetch(`${AI_BASE}/auth/jetbrains-jwt/provide-access/license/v2`, {
+    try {
+      const liteRes = await fetch(`${AI_BASE}/auth/jetbrains-jwt/license/obtain/grazie-lite`, {
         method: "POST",
         headers: {
           Authorization: `Bearer ${idToken}`,
           "Content-Type": "application/json",
           Accept: "application/json",
         },
-        body: JSON.stringify({ licenseId }),
+        body: "{}",
         signal: AbortSignal.timeout(15000),
       });
 
-      if (pRes.ok) {
-        const pData = await pRes.json().catch(() => null);
-        grazieJwt = pData?.token || null;
-      }
-    }
+      if (liteRes.ok) {
+        const liteJson = await liteRes.json();
+        licenseId = liteJson.license?.licenseId || null;
+        grazieJwt = liteJson.token || null;
 
-    if (!grazieJwt) {
-      throw new Error("JetBrains Grazie-Lite JWT was not returned by upstream");
+        if (!grazieJwt && licenseId) {
+          const pRes = await fetch(`${AI_BASE}/auth/jetbrains-jwt/provide-access/license/v2`, {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${idToken}`,
+              "Content-Type": "application/json",
+              Accept: "application/json",
+            },
+            body: JSON.stringify({ licenseId }),
+            signal: AbortSignal.timeout(15000),
+          });
+
+          if (pRes.ok) {
+            const pData = await pRes.json().catch(() => null);
+            grazieJwt = pData?.token || null;
+          }
+        }
+      }
+    } catch (err) {
+      console.warn("[JETBRAINS] Failed to auto-provision Grazie-Lite JWT:", err.message);
     }
 
     return { licenseId, grazieJwt };
@@ -134,18 +129,11 @@ const jetbrains = {
     const email = idPayload.email || graziePayload.ownerEmail || idPayload.jbaLogin || "jetbrains-user";
     const name = idPayload.name || (email ? email.split("@")[0] : "JetBrains AI");
 
-    const jwtExpRemaining = Number.isFinite(graziePayload?.exp)
-      ? graziePayload.exp - Math.floor(Date.now() / 1000)
-      : null;
-    const expiresIn = jwtExpRemaining && jwtExpRemaining > 60
-      ? jwtExpRemaining
-      : (tokens.expires_in || 3600);
-
     return {
       accessToken: tokens.access_token,
       refreshToken: tokens.refresh_token,
       idToken: tokens.id_token,
-      expiresIn,
+      expiresIn: tokens.expires_in,
       lastRefreshAt: new Date().toISOString(),
       email,
       displayName: `${name} (Grazie Lite)`,

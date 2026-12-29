@@ -40,7 +40,7 @@ export async function GET() {
     const loginMethod = isApiKeyLogin ? "API Key" : session?.saml ? "SAML" : session?.oidc ? "OIDC" : "Password";
     // Where this session belongs after signing in. A key without any usable
     // permission gets null so the login page can stop instead of redirecting in a loop.
-    const homePath = isApiKeyLogin && session ? firstAllowedPage(permissions) : "/dashboard";
+    const homePath = isApiKeyLogin ? "/public/usage" : "/dashboard";
 
     return NextResponse.json({
       requireLogin,

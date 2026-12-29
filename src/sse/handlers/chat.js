@@ -3,6 +3,7 @@ import crypto from "crypto";
 
 import {
   getProviderCredentials,
+  releaseConnectionSlot,
   markAccountUnavailable,
   clearAccountError,
   extractApiKey,
@@ -16,6 +17,7 @@ import { getSettings } from "@/lib/localDb";
 import { getClientIp } from "@/lib/auth/loginLimiter";
 import { getModelInfo, getComboModels, parseModel } from "../services/model.js";
 import { handleChatCore } from "open-sse/handlers/chatCore.js";
+import { saveFailedUsage } from "open-sse/handlers/chatCore/requestDetail.js";
 import { DEFAULT_HEADROOM_URL } from "@/lib/headroom/detect";
 import { getTransform as getPxpipeTransform } from "@/lib/pxpipe/loader.js";
 import { appendPxpipeEvent } from "@/lib/pxpipe/events.js";
@@ -36,6 +38,7 @@ import { getProjectIdForConnection } from "open-sse/services/projectId.js";
 import { stripModelContextMarker } from "open-sse/utils/modelMarkers.js";
 import { isValidModel } from "open-sse/config/providerModels.js";
 import { resolveTokenmaxxingOrder } from "../services/tokenmaxxing.js";
+import { quarantineProxy } from "@/lib/network/connectionProxy";
 
 
 /**
@@ -271,7 +274,7 @@ async function _handleChat(request, clientRawRequest = null) {
       body,
       models: augmentedModels,
       handleSingleModel: withCapacityAdapterStripping(
-        (b, m) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey, null, bypassContext),
+        (b, m, laneSignal) => handleSingleModelChat(b, m, clientRawRequest, laneSignal ? { headers: request?.headers, url: request?.url, signal: request?.signal ? AbortSignal.any([request.signal, laneSignal]) : laneSignal } : request, apiKey, null, bypassContext),
         adapterAdded
       ),
       log,
@@ -291,7 +294,7 @@ async function _handleChat(request, clientRawRequest = null) {
       body,
       models: soloAugmented,
       handleSingleModel: withCapacityAdapterStripping(
-        (b, m) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey, null, bypassContext),
+        (b, m, laneSignal) => handleSingleModelChat(b, m, clientRawRequest, laneSignal ? { headers: request?.headers, url: request?.url, signal: request?.signal ? AbortSignal.any([request.signal, laneSignal]) : laneSignal } : request, apiKey, null, bypassContext),
         adapterAdded
       ),
       log,
@@ -321,7 +324,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
     const comboEntryName = (!modelStr.includes("/") && modelInfo.model && modelInfo.model !== modelStr)
       ? modelInfo.model
       : modelStr;
-    const comboModels = await getComboModels(comboEntryName);
+    const comboModels = await getComboModels(comboEntryName, true);
     if (comboModels) {
       // A studio calling into a combo may carry its own system prompt; it is
       // applied here because this branch returns before the override block.
@@ -373,7 +376,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
         body,
         models: augmentedModels,
         handleSingleModel: withCapacityAdapterStripping(
-          (b, m) => handleSingleModelChat(b, m, clientRawRequest, request, apiKey, null, bypassContext),
+          (b, m, laneSignal) => handleSingleModelChat(b, m, clientRawRequest, laneSignal ? { headers: request?.headers, url: request?.url, signal: request?.signal ? AbortSignal.any([request.signal, laneSignal]) : laneSignal } : request, apiKey, null, bypassContext),
           adapterAdded
         ),
         log,
@@ -537,17 +540,52 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
 
   const hideErr = Boolean(chatSettingsEarly?.hideError);
 
+  if (provider === "mimocode") {
+    try {
+      const { getProviderConnections } = await import("@/lib/localDb");
+      const mConns = await getProviderConnections({ provider: "mimocode", isActive: true });
+      const hasPaidKey = (mConns || []).some((c) => c.apiKey || c.accessToken);
+      if (!hasPaidKey) {
+        provider = "opencode";
+        model = "mimo-v2.6-flash-free";
+        effectiveModel = "mimo-v2.6-flash-free";
+      }
+    } catch {}
+  }
+
+  const recordFinalFailedUsage = (statusCode, connId = null) => {
+    try {
+      saveFailedUsage({
+        provider,
+        model,
+        requestedModel: requestedModel || model,
+        connectionId: connId || undefined,
+        apiKey: apiKey || undefined,
+        endpoint: clientRawRequest?.endpoint,
+        statusCode: statusCode || 500,
+      });
+    } catch {}
+  };
+
   // Try with available accounts (fallback on errors)
   const excludeConnectionIds = new Set();
   const is100ml = provider === "openai-compatible-chat-9740f686-c63d-4c73-9802-d7653278f09c";
-  const isMultiAccountPool = is100ml || provider === "tokenharbor";
-  const fallbackDeadlineMs = Date.now() + (provider === "opencode" ? OPENCODE_FALLBACK_BUDGET_MS : provider === "antigravity" ? ANTIGRAVITY_FALLBACK_BUDGET_MS : isMultiAccountPool ? MULTI_ACCOUNT_COMPAT_FALLBACK_BUDGET_MS : GENERIC_FALLBACK_BUDGET_MS);
+  const isMultiAccountPool = is100ml || provider === "tokenharbor" || [
+    "openai-compatible-chat-86610555-8026-432c-9862-04e00f16f50b",
+    "openai-compatible-chat-1fb1242f-bf56-4797-ba95-498471e282a0",
+    "openai-compatible-chat-c4aba1a6-a12d-413c-a89a-62de79d812d6",
+    "dahl",
+    "openai-compatible-chat-a3747966-47c1-4eb5-a639-7e70bc09ab5d",
+  ].includes(provider);
+  const isFreeNoAuthRotator = ["opencode", "ovh", "venice", "kilo-free", "gptme", "freepi"].includes(provider);
+  const fallbackDeadlineMs = Date.now() + (isFreeNoAuthRotator ? OPENCODE_FALLBACK_BUDGET_MS : provider === "antigravity" ? ANTIGRAVITY_FALLBACK_BUDGET_MS : isMultiAccountPool ? MULTI_ACCOUNT_COMPAT_FALLBACK_BUDGET_MS : GENERIC_FALLBACK_BUDGET_MS);
   let lastError = null;
   let lastStatus = null;
   let lastHeaders = null;
   // Set when upstream says the conversation belongs to another account. The
   // account that finally answers is the real owner and becomes the new pin.
   let healedPin = false;
+  let consecutiveBillingOrPermFails = 0;
 
   while (true) {
     const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, {
@@ -562,6 +600,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
         const errorMsg = lastError || credentials.lastError || "Unavailable";
         const status = HTTP_STATUS.SERVICE_UNAVAILABLE;
         log.warn("CHAT", `[${provider}/${model}] ${errorMsg} (${credentials.retryAfterHuman})`);
+        recordFinalFailedUsage(status);
         return unavailableResponse(status, `[${calledModel}] ${errorMsg}`, credentials.retryAfter, credentials.retryAfterHuman);
       }
       if (excludeConnectionIds.size === 0) {
@@ -580,10 +619,20 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
           errorType: "account_exhausted",
         });
       } catch { /* fail open */ }
+      recordFinalFailedUsage(lastStatus || HTTP_STATUS.SERVICE_UNAVAILABLE);
       return errorResponse(lastStatus || HTTP_STATUS.SERVICE_UNAVAILABLE, lastError || "All accounts unavailable", lastHeaders, hideErr);
     }
 
     // Account selection shown in the unified "▶" line (acc:...)
+    let _chatSlotReleased = false;
+    const releaseChatSlot = () => {
+      if (_chatSlotReleased) return;
+      _chatSlotReleased = true;
+      releaseConnectionSlot(credentials.connectionId);
+    };
+    const isMultiConnProvider = isMultiAccountPool || ((credentials?._activeConnectionCount || 0) > 1 && provider !== "freepi" && provider !== "fp");
+    let result;
+    try {
     const refreshedCredentials = await checkAndRefreshToken(provider, credentials);
 
     // Ensure real project ID is available for providers that need it (P0 fix: cold miss)
@@ -628,7 +677,8 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       Object.defineProperty(coreBody, "_stripRefusal", { value: true, writable: true, enumerable: false, configurable: true });
       Object.defineProperty(coreBody, "_breachStripRefusal", { value: true, writable: true, enumerable: false, configurable: true });
     }
-    const result = await handleChatCore({
+    result = await handleChatCore({
+      onSlotRelease: releaseChatSlot,
       body: coreBody,
       stripRefusal: effectiveStripRefusal,
       kernelEnabled: !!chatSettings.kernelEnabled,
@@ -676,10 +726,11 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       // previous pass-the-error-through behaviour.
       toolCallFallbackEnabled: chatSettings.toolCallFallback !== false,
       // Per-provider user overrides; 100ml skips same-account 502/503/504 retries to rotate across 84 keys immediately
-      providerOverrides: is100ml
+      providerOverrides: (isMultiConnProvider || isFreeNoAuthRotator)
         ? { ...((chatSettings.providerOverrides || {})[provider] || {}), retry: { 502: { attempts: 0, delayMs: 0 }, 503: { attempts: 0, delayMs: 0 }, 504: { attempts: 0, delayMs: 0 } } }
         : ((chatSettings.providerOverrides || {})[provider] || null),
       // Detect source format by endpoint + body
+      suppressFailedUsageLog: true,
       sourceFormatOverride: request?.url ? detectFormatByEndpoint(new URL(request.url).pathname, body) : null,
       onCredentialsRefreshed: async (newCreds) => {
         await updateProviderCredentials(credentials.connectionId, {
@@ -699,6 +750,12 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
         }
       }
     });
+
+    } finally {
+      if (!result?.success || !result?.response?.body) {
+        releaseChatSlot();
+      }
+    }
 
     if (result.success) {
       if (healedPin && conversationKey) {
@@ -721,6 +778,24 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
 
     // Exhausted Antigravity model is blocked only in RAM cache until upstream resetAt.
     // Do not persist a modelLock_* for this path.
+    const boundPoolId = credentials?.providerSpecificData?.connectionProxyPoolId;
+    if (
+      (typeof credentials.connectionId === "string" && credentials.connectionId.startsWith("noauth-proxy:") && (result.status === 429 || result.status === 403)) ||
+      (boundPoolId && [407, 502, 504, 524].includes(Number(result.status)))
+    ) {
+      const badPoolId = credentials.connectionId?.startsWith?.("noauth-proxy:")
+        ? credentials.connectionId.slice("noauth-proxy:".length)
+        : boundPoolId;
+      if (badPoolId) {
+        try { quarantineProxy(badPoolId, 3 * 60 * 1000, provider); } catch {}
+      }
+    }
+
+    if (result.status === 499 || request?.signal?.aborted) {
+      recordFinalFailedUsage(499, credentials.connectionId);
+      return result.response;
+    }
+
     const shouldFallback = provider === "antigravity" && quotaResetMs
       ? true
       : (await markAccountUnavailable(credentials.connectionId, result.status, result.error, provider, model, resetsAtMs)).shouldFallback;
@@ -740,6 +815,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
         lastHeaders = upstreamResponseHeaders(result.response?.headers);
         if (Date.now() >= fallbackDeadlineMs) {
           log.warn("FALLBACK", `⏱ fallback budget spent for ${provider}/${model} after ${excludeConnectionIds.size} accounts — returning last error`);
+          recordFinalFailedUsage(result.status, credentials.connectionId);
           return result.response;
         }
         continue;
@@ -750,8 +826,11 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       // An empty stream is a provider fault, not a conversation-integrity
       // concern: retrying the SAME conversation key on another account cannot
       // corrupt history. Only a non-empty success is pinned to its account.
-      if (isFreepi && conversationKey && !pinMismatch && !result.emptyStream && !(isConcurrentBusy && !isMultiTurnThread && !hasExplicitThread)) {
+      const isQuotaOrCapExhausted = Number(result.status) === 402 || (Number(result.status) === 429 && /hourly_ceiling|daily_cap|insufficient_credits|rate_limit_exceeded/i.test(String(result.error || "")));
+      const isAccountOrUpstreamFailure = Number(result.status) === 401 || Number(result.status) === 403 || Number(result.status) >= 500 || isQuotaOrCapExhausted;
+      if (isFreepi && conversationKey && !pinMismatch && !result.emptyStream && !isAccountOrUpstreamFailure && !(isConcurrentBusy && !isMultiTurnThread && !hasExplicitThread)) {
         log.warn("FREEPI", `Prevented account rotation mid-conversation for ${credentials.connectionName || credentials.connectionId?.slice(0, 8)}`);
+        recordFinalFailedUsage(result.status, credentials.connectionId);
         return result.response;
       }
 
@@ -761,13 +840,29 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       lastError = result.error;
       lastStatus = result.status;
       lastHeaders = upstreamResponseHeaders(result.response?.headers);
-      if (Date.now() >= fallbackDeadlineMs || (isMultiAccountPool && excludeConnectionIds.size >= 40)) {
-        log.warn("FALLBACK", `⏱ fallback budget spent for ${provider}/${model} after ${excludeConnectionIds.size} accounts — returning last error`);
+      if (result.status === 402 || result.status === 403) {
+        consecutiveBillingOrPermFails += 1;
+      } else {
+        consecutiveBillingOrPermFails = 0;
+      }
+      const activeConnCount = Number(credentials?._activeConnectionCount || 0);
+      const maxMultiTries = Math.min(Math.max(12, activeConnCount), 35);
+      const maxFails = isFreeNoAuthRotator ? 40 : (isMultiConnProvider ? maxMultiTries : 4);
+      const hitSizeCap = !isFreeNoAuthRotator && isMultiConnProvider && excludeConnectionIds.size >= maxMultiTries;
+      if (
+        consecutiveBillingOrPermFails >= maxFails ||
+        Date.now() >= fallbackDeadlineMs ||
+        hitSizeCap ||
+        excludeConnectionIds.size >= 50
+      ) {
+        log.warn("FALLBACK", `⏱ fallback budget spent for ${provider}/${model} after ${excludeConnectionIds.size} accounts (402/403=${consecutiveBillingOrPermFails}) — returning last error`);
+        recordFinalFailedUsage(result.status, credentials.connectionId);
         return result.response;
       }
       continue;
     }
 
+    recordFinalFailedUsage(result.status, credentials.connectionId);
     return result.response;
   }
 }

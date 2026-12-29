@@ -20,6 +20,7 @@ export default {
   serviceKinds: ["llm", "image", "webSearch"],
   transport: {
     baseUrls: [
+      "https://daily-cloudcode-pa.googleapis.com",
       ANTIGRAVITY_IDE_BASE_URL,
     ],
     format: "antigravity",
@@ -37,6 +38,11 @@ export default {
       },
       "503": {
         attempts: 3,
+      },
+      // No same-url retry on a gateway timeout: Cloud Code already consumed the upstream
+      // budget, and the first-event watchdog reports it as 504 too.
+      "504": {
+        attempts: 0,
       },
     },
     usage: {

@@ -11,10 +11,23 @@
  * can never see a model it would be refused at request time.
  */
 export function parseAllowedModels(allowedModels) {
+  if (Array.isArray(allowedModels)) {
+    const patterns = allowedModels.map((m) => String(m ?? "").trim().toLowerCase()).filter(Boolean);
+    return patterns.length && !patterns.includes("*") ? patterns : null;
+  }
   const raw = String(allowedModels ?? "").trim();
   if (!raw || raw === "*") return null;
+  if (raw.startsWith("[")) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        const patterns = parsed.map((m) => String(m ?? "").trim().toLowerCase()).filter(Boolean);
+        return patterns.length && !patterns.includes("*") ? patterns : null;
+      }
+    } catch {}
+  }
   const patterns = raw.split(",").map((model) => model.trim().toLowerCase()).filter(Boolean);
-  return patterns.length ? patterns : null;
+  return patterns.length && !patterns.includes("*") ? patterns : null;
 }
 
 /** Exact, `prefix*` and `*suffix` patterns, matched case-insensitively. */

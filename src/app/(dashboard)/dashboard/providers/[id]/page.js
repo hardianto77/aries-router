@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useCallback, useRef } from "react";
+import { useState, useEffect, useCallback, useRef, useMemo } from "react";
 import { useParams, useRouter } from "next/navigation";
 import Link from "next/link";
 import Image from "next/image";
@@ -13,10 +13,12 @@ import { getModelsByProviderId, getModelKind } from "@/shared/constants/models";
 import { getThinkingLevels } from "open-sse/providers/thinkingLevels.js";
 import { useCopyToClipboard } from "@/shared/hooks/useCopyToClipboard";
 import { useTaskStore } from "@/store/taskStore";
+import { useNotificationStore } from "@/store/notificationStore";
 import { useModelCaps } from "@/shared/hooks/useModelCaps";
 import { translate } from "@/i18n/runtime";
 import { fetchSuggestedModels } from "@/shared/utils/providerModelsFetcher";
 import { getProviderCustomModelRows } from "@/shared/utils/providerCustomModels";
+import { extractConnectionTier } from "@/shared/utils/accountTier";
 import ModelRow from "./ModelRow";
 import PassthroughModelsSection from "./PassthroughModelsSection";
 import CompatibleModelsSection from "./CompatibleModelsSection";
@@ -28,6 +30,7 @@ import BulkImportCodexModal from "./BulkImportCodexModal";
 import BulkImportGrokCliModal from "./BulkImportGrokCliModal";
 import CustomConfigCard from "./CustomConfigCard";
 import AutoPingScheduleModal from "./AutoPingScheduleModal";
+import AdcodeAuthModal from "@/shared/components/AdcodeAuthModal";
 import MinimaxLeaseButton from "../components/MinimaxLeaseButton.js";
 import { getScheduleSlotLabels } from "@/shared/services/quotaPingSchedule";
 
@@ -57,6 +60,7 @@ export default function ProviderDetailPage() {
   const [showOAuthModal, setShowOAuthModal] = useState(false);
   const [showXiaomiMimoModal, setShowXiaomiMimoModal] = useState(false);
   const [showIFlowCookieModal, setShowIFlowCookieModal] = useState(false);
+  const [showAdcodeModal, setShowAdcodeModal] = useState(false);
   const [showAddApiKeyModal, setShowAddApiKeyModal] = useState(false);
   const [addConnectionError, setAddConnectionError] = useState("");
   const [showBulkImportCodex, setShowBulkImportCodex] = useState(false);
@@ -82,6 +86,7 @@ export default function ProviderDetailPage() {
   const [testingModelIds, setTestingModelIds] = useState(() => new Set());
   const [showAddCustomModel, setShowAddCustomModel] = useState(false);
   const [selectedConnectionIds, setSelectedConnectionIds] = useState([]);
+  const [visibleConnLimit, setVisibleConnLimit] = useState(50);
   const [bulkProxyPoolId, setBulkProxyPoolId] = useState("__none__");
   const [bulkProxySearch, setBulkProxySearch] = useState("");
   const [bulkUpdatingProxy, setBulkUpdatingProxy] = useState(false);
@@ -118,7 +123,10 @@ export default function ProviderDetailPage() {
   const [importingClineModels, setImportingClineModels] = useState(false);
   const [importingProviderModels, setImportingProviderModels] = useState(false);
   const [importingUpstreamModels, setImportingUpstreamModels] = useState(false);
+  const [probingAllModels, setProbingAllModels] = useState(false);
   const [importingConnectionId, setImportingConnectionId] = useState(null);
+  const [liveTierByConn, setLiveTierByConn] = useState({});
+  const notify = useNotificationStore();
   const { copied, copy } = useCopyToClipboard();
 
   // The hammer on the OpenCode Free header flips the lane the executor uses.
@@ -167,10 +175,18 @@ export default function ProviderDetailPage() {
   const AG_RISK_STORAGE_KEY = "ag_risk_confirmed";
 
   const openOAuthConnection = () => {
+    if (providerId === "adcode") {
+      setShowAdcodeModal(true);
+      return;
+    }
     setShowOAuthModal(true);
   };
 
   const triggerOAuthConnection = () => {
+    if (providerId === "adcode") {
+      setShowAdcodeModal(true);
+      return;
+    }
     if (providerId === "antigravity" && typeof window !== "undefined") {
       const confirmed = window.localStorage.getItem(AG_RISK_STORAGE_KEY) === "true";
       if (!confirmed) {
@@ -232,7 +248,7 @@ export default function ProviderDetailPage() {
   const authModes = providerInfo?.authModes || [];
   const isOAuth = !!OAUTH_PROVIDERS[providerId] || !!FREE_PROVIDERS[providerId] || authModes.includes("oauth");
   const supportsApiKeyAuth = !!APIKEY_PROVIDERS[providerId] || authModes.includes("apikey");
-  const isFreeNoAuth = !!FREE_PROVIDERS[providerId]?.noAuth;
+  const isFreeNoAuth = Boolean(FREE_PROVIDERS[providerId]?.noAuth || FREE_TIER_PROVIDERS[providerId]?.noAuth);
   const isWebCookie = !!WEB_COOKIE_PROVIDERS[providerId] || providerInfo?.category === "webCookie" || providerInfo?.authType === "cookie";
   const staticModels = getModelsByProviderId(providerId);
   const models = (providerId === "cursor" || providerId === "zed") && liveModels.length > 0
@@ -475,9 +491,9 @@ export default function ProviderDetailPage() {
   const fetchConnections = useCallback(async () => {
     try {
       const [connectionsRes, nodesRes, proxyPoolsRes, settingsRes] = await Promise.all([
-        fetch("/api/providers", { cache: "no-store" }),
+        fetch(`/api/providers?provider=${encodeURIComponent(providerId)}`, { cache: "no-store" }),
         fetch("/api/provider-nodes", { cache: "no-store" }),
-        fetch("/api/proxy-pools?isActive=true", { cache: "no-store" }),
+        fetch("/api/proxy-pools?isActive=true&slim=1", { cache: "no-store" }),
         fetch("/api/settings", { cache: "no-store" }),
       ]);
       const connectionsData = await connectionsRes.json();
@@ -751,7 +767,8 @@ export default function ProviderDetailPage() {
 
   // `transport` pins a realtime STT dispatch marker (shared whitelist
   // STT_TRANSPORT_META); the API only honours it on type "stt" records.
-  const handleAddCustomModel = async (modelId, type = "llm", providerAliasOverride = providerStorageAlias, caps, transport, ownedBy = "", multipliers = {}) => {
+  const handleAddCustomModel = async (modelId, type = "llm", providerAliasOverride = providerStorageAlias, caps, transport, ownedBy = "", multipliers = {}, options = {}) => {
+    const { silent = false, onError = null } = options || {};
     try {
       const res = await fetch("/api/models/custom", {
         method: "POST",
@@ -769,14 +786,22 @@ export default function ProviderDetailPage() {
         }),
       });
       if (res.ok) {
-        await fetchCustomModels();
-        if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("customModelChanged"));
+        if (!silent) {
+          await fetchCustomModels();
+          if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("customModelChanged"));
+        }
+        return true;
       } else {
-        const data = await res.json();
-        alert(data.error || "Failed to add custom model");
+        const data = await res.json().catch(() => ({}));
+        const errMsg = data.error || `HTTP ${res.status} Failed to add custom model`;
+        if (onError) onError(errMsg);
+        if (!silent) alert(errMsg);
+        return false;
       }
     } catch (error) {
       console.log("Error adding custom model:", error);
+      if (onError) onError(error?.message || "Network error");
+      return false;
     }
   };
 
@@ -813,143 +838,326 @@ export default function ProviderDetailPage() {
     useTaskStore.getState().finish(taskId);
   };
 
-  // Bulk import provider catalog / suggested models
+  const getConnTier = useCallback((conn) => {
+    if (!conn) return null;
+    return liveTierByConn[conn.id] || extractConnectionTier(conn);
+  }, [liveTierByConn]);
+
+  const getConnLabel = (conn) =>
+    conn?.name?.trim() || conn?.email?.trim() || conn?.displayName?.trim() || conn?.id || "Account";
+
+  const activeUpstreamConnection = useMemo(
+    () => connections.find((c) => c.isActive !== false) || connections[0] || null,
+    [connections]
+  );
+
+  const activeUpstreamTier = useMemo(
+    () => getConnTier(activeUpstreamConnection),
+    [getConnTier, activeUpstreamConnection]
+  );
+
+  const escapeRegExp = (str) => String(str || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+  // Bulk import provider catalog / suggested models (static/catalog list, not account-filtered)
   const handleImportProviderModels = async () => {
-    if (importingProviderModels) return;
+    if (importingProviderModels || importingUpstreamModels || probingAllModels) return;
+    const combined = [
+      ...suggestedModels,
+      ...models.map((m) => ({ id: m.id, name: m.name || m.id, isFree: m.isFree })),
+      ...kiloFreeModels.map((m) => ({ id: m.id, name: m.name || m.id, isFree: true })),
+    ];
+
+    // Compatible providers have no built-in static catalog; fall back directly to live /models discovery
+    if (combined.length === 0 && isCompatible) {
+      if (activeUpstreamConnection) {
+        return handleImportUpstreamModels(activeUpstreamConnection.id);
+      }
+      notify.warning("No built-in catalog for compatible providers. Add an active connection/key first to import from /models.", "PROVIDER CATALOG");
+      return;
+    }
+
     const taskId = `import-provider-models-${Date.now()}`;
     setImportingProviderModels(true);
     startImportTask(taskId, `Importing ${providerInfo?.name || providerId} catalog models`);
 
     try {
-      const addedFullModels = new Set([
+      const existingSet = new Set([
         ...Object.values(modelAliases),
         ...customModels
-          .filter((m) => m.providerAlias === providerStorageAlias)
+          .filter((m) => m.providerAlias === providerStorageAlias && (m.kind || m.type || "llm") === "llm")
           .map((m) => `${providerStorageAlias}/${m.id}`),
       ]);
-      const combined = [
-        ...suggestedModels,
-        ...models.map((m) => ({ id: m.id, name: m.name || m.id, isFree: m.isFree })),
-        ...kiloFreeModels.map((m) => ({ id: m.id, name: m.name || m.id, isFree: true })),
-      ];
+      const disabledSet = new Set(disabledModelIds);
+      const prefixRe = new RegExp(`^(${escapeRegExp(providerStorageAlias)}|${escapeRegExp(providerId)})/`);
       const seen = new Set();
       const uniqueToImport = [];
+      let enabledCount = 0;
+
       for (const m of combined) {
-        if (!m?.id || seen.has(m.id)) continue;
-        seen.add(m.id);
-        const cleanId = m.id.replace(new RegExp(`^${providerStorageAlias}/`), "");
-        if (addedFullModels.has(`${providerStorageAlias}/${cleanId}`) || addedFullModels.has(cleanId)) {
+        if (!m?.id) continue;
+        const cleanId = m.id.replace(prefixRe, "");
+        if (!cleanId || seen.has(cleanId)) continue;
+        seen.add(cleanId);
+        if (existingSet.has(`${providerStorageAlias}/${cleanId}`) || existingSet.has(cleanId)) {
+          if (disabledSet.has(cleanId)) {
+            await handleEnableModel(cleanId);
+            enabledCount++;
+          }
           continue;
         }
         uniqueToImport.push({ ...m, cleanId });
       }
 
+      if (seen.size === 0) {
+        const msg = "No provider catalog models available for this provider.";
+        notify.warning(msg, "PROVIDER CATALOG");
+        finishImportTask(taskId, msg);
+        return;
+      }
+
       if (uniqueToImport.length === 0) {
-        alert("All provider catalog models already imported.");
-        finishImportTask(taskId, "All provider catalog models already exist");
+        const msg = enabledCount > 0
+          ? `All catalog models already existed; re-enabled ${enabledCount} model(s).`
+          : `All ${seen.size} provider catalog model(s) are already registered.`;
+        notify.info(msg, "PROVIDER CATALOG");
+        finishImportTask(taskId, msg);
         return;
       }
 
       useTaskStore.getState().update(taskId, {
-        message: `Importing ${uniqueToImport.length} models...`,
+        message: `Importing ${uniqueToImport.length} catalog models...`,
         progress: 0,
       });
 
       let importedCount = 0;
-      for (let i = 0; i < uniqueToImport.length; i++) {
-        const item = uniqueToImport[i];
+      let failedCount = 0;
+      let lastError = "";
+      let doneCount = 0;
+      const BATCH_SIZE = 5;
+      for (let i = 0; i < uniqueToImport.length; i += BATCH_SIZE) {
+        const batch = uniqueToImport.slice(i, i + BATCH_SIZE);
+        await Promise.all(batch.map(async (item) => {
+          const ok = await handleAddCustomModel(
+            item.cleanId,
+            "llm",
+            providerStorageAlias,
+            undefined,
+            undefined,
+            "",
+            {},
+            { silent: true, onError: (msg) => { lastError = msg; } }
+          );
+          if (ok) {
+            existingSet.add(`${providerStorageAlias}/${item.cleanId}`);
+            importedCount++;
+          } else {
+            failedCount++;
+          }
+          if (disabledSet.has(item.cleanId)) {
+            await handleEnableModel(item.cleanId);
+            enabledCount++;
+          }
+          doneCount++;
+        }));
         useTaskStore.getState().update(taskId, {
-          message: `Adding ${item.cleanId} (${i + 1}/${uniqueToImport.length})...`,
-          progress: Math.round(((i + 1) / uniqueToImport.length) * 100),
+          message: `Importing catalog models (${doneCount}/${uniqueToImport.length})...`,
+          progress: Math.round((doneCount / uniqueToImport.length) * 100),
         });
-        await handleAddCustomModel(item.cleanId, "llm", providerStorageAlias);
-        if (disabledModelIds.includes(item.cleanId)) {
-          await handleEnableModel(item.cleanId);
-        }
-        importedCount++;
       }
 
-      finishImportTask(taskId, `Imported ${importedCount} provider models`);
+      if (importedCount > 0) {
+        await fetchCustomModels();
+        if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("customModelChanged"));
+      }
+
+      const parts = [`Added ${importedCount} catalog model(s)`];
+      if (enabledCount > 0) parts.push(`re-enabled ${enabledCount}`);
+      if (failedCount > 0) parts.push(`${failedCount} failed${lastError ? ` (${lastError})` : ""}`);
+      const msg = `${parts.join(" · ")}.`;
+      if (importedCount === 0 && failedCount > 0) {
+        notify.error(msg, "PROVIDER CATALOG");
+      } else if (failedCount > 0) {
+        notify.warning(msg, "PROVIDER CATALOG");
+      } else {
+        notify.success(msg, "PROVIDER CATALOG");
+      }
+      finishImportTask(taskId, msg);
     } catch (err) {
       console.log("Error importing provider models:", err);
+      notify.error("Failed to import provider catalog models.", "PROVIDER CATALOG");
       finishImportTask(taskId, "Import failed");
     } finally {
       setImportingProviderModels(false);
     }
   };
 
-  // Bulk import upstream models discovered from active account connection
+  // Bulk import upstream models discovered from the selected account (matches its plan/tier)
   const handleImportUpstreamModels = async (targetConnId = null) => {
-    if (importingUpstreamModels) return;
+    if (importingUpstreamModels || importingProviderModels || probingAllModels) return;
     const targetConnection = targetConnId
       ? connections.find((c) => c.id === targetConnId)
-      : connections.find((conn) => conn.isActive !== false) || connections[0];
+      : activeUpstreamConnection;
 
     if (!targetConnection) {
-      alert("Please add an active connection first to import upstream models.");
+      notify.warning("Add an active account connection first to import upstream models.", "UPSTREAM");
       return;
     }
 
+    const accountLabel = getConnLabel(targetConnection);
     const taskId = `import-upstream-models-${Date.now()}`;
     setImportingUpstreamModels(true);
-    if (targetConnId) setImportingConnectionId(targetConnId);
-    startImportTask(taskId, `Importing upstream models (${targetConnection.name || targetConnection.email || targetConnection.id})`);
+    setImportingConnectionId(targetConnection.id);
+    startImportTask(taskId, `Importing upstream models (${accountLabel})`);
 
     try {
-      const res = await fetch(`/api/providers/${targetConnection.id}/models`);
-      const data = await res.json();
+      const res = await fetch(`/api/providers/${targetConnection.id}/models`, { cache: "no-store" });
+      const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        const msg = data.error || "Failed to fetch upstream models";
-        alert(msg);
+        const msg = data.error || `HTTP ${res.status} Failed to fetch upstream models`;
+        const errTier = getConnTier(targetConnection);
+        const toastTitle = `UPSTREAM${errTier?.label ? ` · ${errTier.label}` : ""}`;
+        notify.error(`${accountLabel}: ${msg}`, toastTitle);
         finishImportTask(taskId, msg);
         return;
       }
 
+      const detectedTier = data.accountTier || getConnTier(targetConnection);
+      const detectedAuthKind = data.authType || targetConnection.authType || (targetConnection.apiKey && !targetConnection.accessToken ? "apikey" : isOAuth ? "oauth" : "apikey");
+      const authSuffix = detectedAuthKind === "apikey" ? " · KEY" : detectedAuthKind === "cookie" ? " · COOKIE" : "";
+      const upstreamToastTitle = `UPSTREAM${authSuffix}${detectedTier?.label ? ` · ${detectedTier.label}` : ""}`;
+      const displayAccount = data.accountLabel || accountLabel;
+      if (data.accountTier) {
+        setLiveTierByConn((prev) => ({ ...prev, [targetConnection.id]: data.accountTier }));
+      }
+      const isStaticFallback = data.source === "static-fallback";
       const rawModels = data.models || [];
       if (rawModels.length === 0) {
-        alert("No upstream models returned from the account.");
-        finishImportTask(taskId, "No upstream models returned");
+        const msg = data.warning || "No upstream models returned for this account.";
+        notify.warning(`${displayAccount}: ${msg}`, upstreamToastTitle);
+        finishImportTask(taskId, msg);
         return;
       }
 
       useTaskStore.getState().update(taskId, {
-        message: `Discovered ${rawModels.length} models, checking...`,
+        message: `Discovered ${rawModels.length} model(s), syncing...`,
         progress: 0,
       });
 
-      let importedCount = 0;
-      for (const [index, model] of rawModels.entries()) {
-        const rawModelId = model.id || model.name || model.model;
+      const prefixRe = new RegExp(`^(${escapeRegExp(providerStorageAlias)}|${escapeRegExp(providerId)}|qoder-cn|qoder)/`);
+      const existingCustomRows = customModels.filter(
+        (entry) => entry.providerAlias === providerStorageAlias && (entry.kind || entry.type || "llm") === "llm"
+      );
+      const existingSet = new Set([
+        ...existingCustomRows.map((entry) => entry.id),
+        ...Object.values(modelAliases)
+          .filter((val) => typeof val === "string" && val.startsWith(`${providerStorageAlias}/`))
+          .map((val) => val.slice(providerStorageAlias.length + 1)),
+      ]);
+      const disabledSet = new Set(disabledModelIds);
+      const upstreamIds = new Set();
+      const toSync = [];
+
+      for (const model of rawModels) {
+        const rawModelId = typeof model === "string" ? model : (model?.id || model?.name || model?.model);
         if (!rawModelId) continue;
+        const cleanModelId = rawModelId.replace(prefixRe, "");
+        if (!cleanModelId || upstreamIds.has(cleanModelId)) continue;
+        upstreamIds.add(cleanModelId);
+        toSync.push(cleanModelId);
+      }
 
+      let importedCount = 0;
+      let enabledCount = 0;
+      let failedCount = 0;
+      let lastError = "";
+      let doneCount = 0;
+      const BATCH_SIZE = 5;
+
+      for (let i = 0; i < toSync.length; i += BATCH_SIZE) {
+        const batch = toSync.slice(i, i + BATCH_SIZE);
+        await Promise.all(batch.map(async (cleanModelId) => {
+          if (!existingSet.has(cleanModelId)) {
+            const ok = await handleAddCustomModel(
+              cleanModelId,
+              "llm",
+              providerStorageAlias,
+              undefined,
+              undefined,
+              "",
+              {},
+              { silent: true, onError: (msg) => { lastError = msg; } }
+            );
+            if (ok) {
+              existingSet.add(cleanModelId);
+              importedCount += 1;
+            } else {
+              failedCount += 1;
+            }
+          }
+          if (disabledSet.has(cleanModelId)) {
+            await handleEnableModel(cleanModelId);
+            enabledCount += 1;
+          }
+          doneCount += 1;
+        }));
         useTaskStore.getState().update(taskId, {
-          message: `Checking ${rawModelId} (${index + 1}/${rawModels.length})...`,
-          progress: Math.round(((index + 1) / rawModels.length) * 100),
+          message: `Syncing upstream models (${doneCount}/${toSync.length})...`,
+          progress: Math.round((doneCount / toSync.length) * 100),
         });
+      }
 
-        const cleanModelId = rawModelId
-          .replace(new RegExp(`^(${providerStorageAlias}|${providerId}|qoder-cn|qoder)/`), "");
+      let removedCount = 0;
+      const nonPlanCustomIds = !isStaticFallback && upstreamIds.size > 0
+        ? existingCustomRows
+            .filter((entry) => entry.source === "custom" && !upstreamIds.has(entry.id))
+            .map((entry) => entry.id)
+        : [];
 
-        const alreadyExists = customModels.some(
-          (entry) => entry.providerAlias === providerStorageAlias && entry.id === cleanModelId && (entry.kind || entry.type || "llm") === "llm"
-        ) || Object.values(modelAliases).includes(`${providerStorageAlias}/${cleanModelId}`);
-
-        if (alreadyExists) continue;
-
-        await handleAddCustomModel(cleanModelId, "llm", providerStorageAlias);
-        if (disabledModelIds.includes(cleanModelId)) {
-          await handleEnableModel(cleanModelId);
+      // Automatically align registered Available Models with the account/key's live plan
+      // so Pro/Ultra/Free/Key imports reflect exact plan entitlement right away.
+      if (nonPlanCustomIds.length > 0) {
+        for (const extraId of nonPlanCustomIds) {
+          try {
+            const params = new URLSearchParams({ providerAlias: providerStorageAlias, id: extraId, type: "llm" });
+            const delRes = await fetch(`/api/models/custom?${params}`, { method: "DELETE" });
+            if (delRes.ok) removedCount += 1;
+          } catch (delErr) {
+            console.log("Error pruning non-plan model:", extraId, delErr);
+          }
         }
-        importedCount += 1;
       }
 
-      if (importedCount === 0) {
-        finishImportTask(taskId, "All upstream models already exist");
-      } else {
-        finishImportTask(taskId, `Imported ${importedCount} upstream models`);
+      if (importedCount > 0 || removedCount > 0) {
+        await fetchCustomModels();
+        if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("customModelChanged"));
       }
+
+      const summaryParts = [];
+      if (importedCount > 0) summaryParts.push(`Added ${importedCount}`);
+      if (enabledCount > 0) summaryParts.push(`re-enabled ${enabledCount}`);
+      if (failedCount > 0) summaryParts.push(`${failedCount} failed${lastError ? ` (${lastError})` : ""}`);
+      if (removedCount > 0) summaryParts.push(`removed ${removedCount} outside plan`);
+      if (importedCount === 0 && enabledCount === 0 && failedCount === 0 && removedCount === 0) {
+        summaryParts.push("Available models already match this plan");
+      }
+      summaryParts.push(`${upstreamIds.size} total from ${isStaticFallback ? "static fallback" : "upstream"}`);
+
+      const msg = isStaticFallback
+        ? `${data.warning || "Live upstream unavailable — used static fallback."} (${summaryParts.join(" · ")})`
+        : `${summaryParts.join(" · ")}.`;
+
+      if (importedCount === 0 && failedCount > 0) {
+        notify.error(`${displayAccount}: ${msg}`, upstreamToastTitle);
+      } else if (isStaticFallback || failedCount > 0) {
+        notify.warning(`${displayAccount}: ${msg}`, upstreamToastTitle);
+      } else {
+        notify.success(`${displayAccount}: ${msg}`, upstreamToastTitle);
+      }
+      finishImportTask(taskId, msg);
     } catch (error) {
       console.log("Error importing upstream models:", error);
+      const fallbackTier = getConnTier(targetConnection);
+      notify.error(`${accountLabel}: Failed to fetch upstream models from account.`, `UPSTREAM${fallbackTier?.label ? ` · ${fallbackTier.label}` : ""}`);
       finishImportTask(taskId, "Fetch failed");
     } finally {
       setImportingUpstreamModels(false);
@@ -1190,28 +1398,35 @@ export default function ProviderDetailPage() {
   const runPvSync = async (mode) => {
     if (pvDirectSyncing) return;
     setPvDirectSyncing(mode);
-    setPvSyncStatusMsg(mode === "warp" ? "Rotating WARP egress..." : "Testing & refreshing pure-residential pool...");
+    setPvSyncStatusMsg(mode === "warp" ? "Verifying fresh live WARP and binding provider..." : "Importing fresh verified proxies and binding provider...");
     try {
       if (mode === "warp") {
-        const res = await fetch("/api/proxy-pools/warp-rotate", { method: "POST" });
-        const data = await res.json();
-        if (data.success) {
-          setPvSyncStatusMsg(`WARP rotate OK: egress ${data.ip || "healthy"}`);
-        } else {
-          setPvSyncStatusMsg(`Failed: ${data.error || "WARP rotate failed"}`);
-        }
-      } else {
-        const res = await fetch("/api/residential-fresh", {
+        const res = await fetch("/api/proxy-pools/warp-rotate", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ action: "refresh" }),
+          body: JSON.stringify({ provider: providerId, bindToProviders: true }),
         });
         const data = await res.json();
-        if (data.success) {
-          setPvSyncStatusMsg(data.message || "Pure-residential proxy pool refreshed");
-          await fetchConnections();
+        if (res.ok && data.success) {
+          setPvSyncStatusMsg(data.message || `Verified fresh live WARP ${data.ip || ""} and bound ${providerId}.`);
+          await Promise.all([fetchConnections(), refreshActiveProxyPools()]);
+          window.dispatchEvent(new CustomEvent("aries:proxy-synced", { detail: { providerId, mode } }));
         } else {
-          setPvSyncStatusMsg(`Failed: ${data.error || "Sync failed"}`);
+          setPvSyncStatusMsg(`Failed: ${data.error || "WARP verification & binding failed"}`);
+        }
+      } else {
+        const res = await fetch("/api/providers/sync-direct-proxy", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ provider: providerId, harvestIfLow: true, minLive: 5 }),
+        });
+        const data = await res.json();
+        if (res.ok && data.success) {
+          setPvSyncStatusMsg(data.message || `Bound ${data.distinctProxiesUsed || 0} live residential proxies across ${data.updatedConnections || 0} connection(s).`);
+          await Promise.all([fetchConnections(), refreshActiveProxyPools()]);
+          window.dispatchEvent(new CustomEvent("aries:proxy-synced", { detail: { providerId, mode } }));
+        } else {
+          setPvSyncStatusMsg(`Failed: ${data.error || "Proxy import failed"}`);
         }
       }
     } catch (err) {
@@ -1439,7 +1654,7 @@ export default function ProviderDetailPage() {
   };
 
   const handleApplyOneToOne = () => {
-    const activePools = proxyPools.filter((p) => p.isActive === true);
+    const activePools = proxyPools.filter((p) => p.isActive === true && (!p.testStatus || p.testStatus === "active" || p.testStatus === "working"));
     if (activePools.length === 0) {
       alert("No active proxy pools available.");
       return;
@@ -1454,9 +1669,17 @@ export default function ProviderDetailPage() {
 
   const isSelected = (connectionId) => selectedConnectionIds.includes(connectionId);
 
+  const proxyPoolMap = useMemo(
+    () => new Map((proxyPools || []).map((pool) => [pool.id, pool])),
+    [proxyPools]
+  );
+
+  const visibleConnections = connections.slice(0, visibleConnLimit);
+  const remainingConnCount = Math.max(0, connections.length - visibleConnections.length);
+
   const connectionsList = (
     <div className="flex min-w-0 flex-col divide-y divide-black/[0.03] dark:divide-white/[0.03] max-h-[500px] overflow-y-auto pr-1">
-      {connections
+      {visibleConnections
         .map((conn, index) => (
           <div key={conn.id} className="flex min-w-0 items-stretch">
             <div className="flex shrink-0 items-center pl-1 sm:pl-2">
@@ -1471,6 +1694,7 @@ export default function ProviderDetailPage() {
               <ConnectionRow
                 connection={conn}
                 proxyPools={proxyPools}
+                proxyPoolMap={proxyPoolMap}
                 isOAuth={isOAuth}
                 isFirst={index === 0}
                 isLast={index === connections.length - 1}
@@ -1514,10 +1738,23 @@ export default function ProviderDetailPage() {
             </div>
           </div>
         ))}
+      {remainingConnCount > 0 && (
+        <div className="flex flex-wrap items-center justify-center gap-2 py-3">
+          <span className="text-xs text-text-muted">
+            Showing {visibleConnections.length} of {connections.length}
+          </span>
+          <Button size="sm" variant="secondary" onClick={() => setVisibleConnLimit((n) => n + 50)}>
+            Show 50 more
+          </Button>
+          <Button size="sm" variant="outline" onClick={() => setVisibleConnLimit(connections.length)}>
+            Show all ({connections.length})
+          </Button>
+        </div>
+      )}
     </div>
   );
 
-  const activePools = proxyPools.filter((p) => p.isActive === true);
+  const activePools = proxyPools.filter((p) => p.isActive === true && (!p.testStatus || p.testStatus === "active" || p.testStatus === "working"));
   const filteredBulkPools = activePools.filter((pool) => {
     const q = bulkProxySearch.trim().toLowerCase();
     if (!q) return true;
@@ -1612,11 +1849,93 @@ export default function ProviderDetailPage() {
       const data = await res.json();
       setModelTestResults((prev) => ({ ...prev, [modelId]: data.ok ? "ok" : "error" }));
       setModelsTestError(data.ok ? "" : (data.error || "Model not reachable"));
+      return Boolean(data.ok);
     } catch {
       setModelTestResults((prev) => ({ ...prev, [modelId]: "error" }));
       setModelsTestError("Network error");
+      return false;
     } finally {
       setTestingModelIds((prev) => { const n = new Set(prev); n.delete(modelId); return n; });
+    }
+  };
+
+  const handleProbeAllModels = async () => {
+    if (probingAllModels || importingProviderModels || importingUpstreamModels) return;
+    const registeredRows = getProviderCustomModelRows({
+      customModels,
+      modelAliases,
+      providerAlias: providerStorageAlias,
+      builtInModels: [],
+      type: "llm",
+    }).filter((row) => isCompatible || !studioTargetIndex.isStudioTarget(providerStorageAlias, row.id));
+    const targetIds = Array.from(new Set(registeredRows.map((row) => row.id).filter(Boolean)));
+    if (targetIds.length === 0) {
+      notify.info("No registered models in Available Models to probe.", "PROBE ALL MODELS");
+      return;
+    }
+    if (connections.length === 0 && !isFreeNoAuth) {
+      notify.warning("Add an active connection first to probe models.", "PROBE ALL MODELS");
+      return;
+    }
+
+    const taskId = `probe-all-models-${Date.now()}`;
+    setProbingAllModels(true);
+    setModelsTestError("");
+    useTaskStore.getState().start({
+      id: taskId,
+      title: `Probing ${targetIds.length} model(s)`,
+      message: `0/${targetIds.length} probed`,
+      progress: 0,
+      href: typeof window !== "undefined" ? window.location.pathname : null,
+    });
+
+    let passed = 0;
+    let failed = 0;
+    let completed = 0;
+    let cursor = 0;
+    const CONCURRENCY = Math.min(3, targetIds.length);
+
+    const worker = async () => {
+      while (cursor < targetIds.length) {
+        const modelId = targetIds[cursor];
+        cursor += 1;
+        setTestingModelIds((prev) => new Set(prev).add(modelId));
+        try {
+          const res = await fetch("/api/models/test", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ model: `${providerStorageAlias}/${modelId}` }),
+          });
+          const data = await res.json();
+          const ok = Boolean(data?.ok);
+          if (ok) passed += 1;
+          else failed += 1;
+          setModelTestResults((prev) => ({ ...prev, [modelId]: ok ? "ok" : "error" }));
+        } catch {
+          failed += 1;
+          setModelTestResults((prev) => ({ ...prev, [modelId]: "error" }));
+        } finally {
+          setTestingModelIds((prev) => { const n = new Set(prev); n.delete(modelId); return n; });
+          completed += 1;
+          useTaskStore.getState().update(taskId, {
+            message: `${completed}/${targetIds.length} probed (${passed} ok, ${failed} failed)`,
+            progress: Math.round((completed / targetIds.length) * 100),
+          });
+        }
+      }
+    };
+
+    try {
+      await Promise.all(Array.from({ length: CONCURRENCY }, () => worker()));
+      const summary = failed === 0
+        ? `All ${passed} model(s) passed probe.`
+        : `${passed}/${targetIds.length} model(s) passed, ${failed} failed.`;
+      if (failed === 0) notify.success(summary, "PROBE ALL MODELS");
+      else if (passed > 0) notify.warning(summary, "PROBE ALL MODELS");
+      else notify.error(summary, "PROBE ALL MODELS");
+      finishImportTask(taskId, summary);
+    } finally {
+      setProbingAllModels(false);
     }
   };
 
@@ -1636,6 +1955,9 @@ export default function ProviderDetailPage() {
           onDeleteCustomModel={(modelId) => handleDeleteCustomModel(modelId, "llm", providerStorageAlias)}
           connections={connections}
           isAnthropic={isAnthropicCompatible}
+          modelTestResults={modelTestResults}
+          testingModelIds={testingModelIds}
+          onTestModel={handleTestModel}
         />
       );
     }
@@ -1658,78 +1980,79 @@ export default function ProviderDetailPage() {
       type: "llm",
     }).filter((row) => !studioTargetIndex.isStudioTarget(providerStorageAlias, row.id));
     return (
-      <div className="flex flex-wrap gap-3">
-        {/* Custom models first */}
-        {customModelRows.map((model) => {
-          const suggested = suggestedModels.find((s) => s.id === model.id);
-          const effectiveIsFree = suggested?.isFree !== undefined ? suggested.isFree : model.isFree;
-          return (
-            <ModelRow
-              key={`${model.source}-${model.fullModel}`}
-              model={{ id: model.id, name: model.name }}
-              fullModel={`${providerDisplayAlias}/${model.id}`}
-              alias={model.alias}
-              copied={copied}
-              onCopy={copy}
-              onSetAlias={() => {}}
-              onDeleteAlias={() => {
-                if (model.source === "custom") {
-                  handleDeleteCustomModel(model.id, "llm", providerStorageAlias);
-                } else {
-                  handleDeleteAlias(model.alias);
-                }
-              }}
-              testStatus={modelTestResults[model.id]}
-              onTest={connections.length > 0 || isFreeNoAuth ? () => handleTestModel(model.id) : undefined}
-              isTesting={testingModelIds.has(model.id)}
-              isCustom
-              isFree={effectiveIsFree}
-              caps={getCaps(`${providerId}/${model.id}`)}
-              thinkingSuffix={resolveThinkingSuffix(model.id)}
-            />
-          );
-        })}
+      <div className="flex min-w-0 flex-col gap-4">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+          {/* Custom models first */}
+          {customModelRows.map((model) => {
+            const suggested = suggestedModels.find((s) => s.id === model.id);
+            const effectiveIsFree = suggested?.isFree !== undefined ? suggested.isFree : model.isFree;
+            return (
+              <ModelRow
+                key={`${model.source}-${model.fullModel}`}
+                model={{ id: model.id, name: model.name }}
+                fullModel={`${providerDisplayAlias}/${model.id}`}
+                alias={model.alias}
+                copied={copied}
+                onCopy={copy}
+                onSetAlias={() => {}}
+                onDeleteAlias={() => {
+                  if (model.source === "custom") {
+                    handleDeleteCustomModel(model.id, "llm", providerStorageAlias);
+                  } else {
+                    handleDeleteAlias(model.alias);
+                  }
+                }}
+                testStatus={modelTestResults[model.id]}
+                onTest={connections.length > 0 || isFreeNoAuth ? () => handleTestModel(model.id) : undefined}
+                isTesting={testingModelIds.has(model.id)}
+                isCustom
+                isFree={effectiveIsFree}
+                caps={getCaps(`${providerId}/${model.id}`)}
+                thinkingSuffix={resolveThinkingSuffix(model.id)}
+              />
+            );
+          })}
 
-        {displayModels.map((model) => {
-          const suggested = suggestedModels.find((s) => s.id === model.id);
-          const effectiveIsFree = suggested?.isFree !== undefined
-            ? suggested.isFree
-            : (!suggestedModelsError && suggestedModels.length > 0 ? false : model.isFree);
-          const fullModel = `${providerStorageAlias}/${model.id}`;
-          const oldFormatModel = `${providerId}/${model.id}`;
-          const existingAlias = Object.entries(modelAliases).find(
-            ([, m]) => m === fullModel || m === oldFormatModel
-          )?.[0];
-          return (
-            <ModelRow
-              key={model.id}
-              model={model}
-              fullModel={`${providerDisplayAlias}/${model.id}`}
-              alias={existingAlias}
-              copied={copied}
-              onCopy={copy}
-              onSetAlias={(alias) => handleSetAlias(model.id, alias, providerStorageAlias)}
-              onDeleteAlias={() => handleDeleteAlias(existingAlias)}
-              testStatus={modelTestResults[model.id]}
-              onTest={connections.length > 0 || isFreeNoAuth ? () => handleTestModel(model.id) : undefined}
-              isTesting={testingModelIds.has(model.id)}
-              isFree={effectiveIsFree}
-              onDisable={() => handleDisableModel(model.id)}
-              caps={getCaps(`${providerId}/${model.id}`)}
-              thinkingSuffix={resolveThinkingSuffix(model.id)}
-            />
-          );
-        })}
+          {displayModels.map((model) => {
+            const suggested = suggestedModels.find((s) => s.id === model.id);
+            const effectiveIsFree = suggested?.isFree !== undefined
+              ? suggested.isFree
+              : (!suggestedModelsError && suggestedModels.length > 0 ? false : model.isFree);
+            const fullModel = `${providerStorageAlias}/${model.id}`;
+            const oldFormatModel = `${providerId}/${model.id}`;
+            const existingAlias = Object.entries(modelAliases).find(
+              ([, m]) => m === fullModel || m === oldFormatModel
+            )?.[0];
+            return (
+              <ModelRow
+                key={model.id}
+                model={model}
+                fullModel={`${providerDisplayAlias}/${model.id}`}
+                alias={existingAlias}
+                copied={copied}
+                onCopy={copy}
+                onSetAlias={(alias) => handleSetAlias(model.id, alias, providerStorageAlias)}
+                onDeleteAlias={() => handleDeleteAlias(existingAlias)}
+                testStatus={modelTestResults[model.id]}
+                onTest={connections.length > 0 || isFreeNoAuth ? () => handleTestModel(model.id) : undefined}
+                isTesting={testingModelIds.has(model.id)}
+                isFree={effectiveIsFree}
+                onDisable={() => handleDisableModel(model.id)}
+                caps={getCaps(`${providerId}/${model.id}`)}
+                thinkingSuffix={resolveThinkingSuffix(model.id)}
+              />
+            );
+          })}
 
-        {/* Add model button - inline, same style as model chips */}
-        <button
-          onClick={() => setShowAddCustomModel(true)}
-          className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-dashed border-primary/40 px-3 py-2 text-xs text-primary transition-colors hover:border-primary hover:bg-primary/5 sm:w-auto"
-        >
-          <span className="material-symbols-outlined text-sm">add</span>
-          Add Model
-        </button>
-
+          {/* Add model button - matches ModelRow card height in the grid */}
+          <button
+            onClick={() => setShowAddCustomModel(true)}
+            className="flex min-h-[54px] w-full items-center justify-center gap-1.5 rounded-lg border border-dashed border-primary/40 px-3 py-2.5 text-xs font-medium text-primary transition-colors hover:border-primary hover:bg-primary/5 cursor-pointer"
+          >
+            <span className="material-symbols-outlined text-sm leading-none">add</span>
+            <span>Add Model</span>
+          </button>
+        </div>
 
         {/* Suggested models from provider API or built-in catalog - show only models not yet added. */}
         {(() => {
@@ -1760,11 +2083,11 @@ export default function ProviderDetailPage() {
 
           if (notAdded.length === 0 && !suggestedModelsError) return null;
           return (
-            <div className="w-full mt-2">
+            <div className="min-w-0 w-full space-y-3">
               {freeSuggested.length > 0 && (
-                <>
+                <div>
                   <p className="text-xs text-text-muted mb-2">Suggested free models ({freeSuggested.length}):</p>
-                  <div className="flex flex-wrap gap-2 mb-3">
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
                     {freeSuggested.map((m) => (
                       <button
                         key={m.id}
@@ -1774,24 +2097,28 @@ export default function ProviderDetailPage() {
                             await handleEnableModel(m.id);
                           }
                         }}
-                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-success/30 dark:border-success/25 text-xs text-text-muted hover:text-primary hover:border-primary/40 hover:bg-primary/5 transition-colors"
+                        className="flex w-full min-w-0 items-center justify-between gap-2 px-3 py-2 rounded-lg border border-success/30 dark:border-success/25 text-xs text-text-muted hover:text-primary hover:border-primary/40 hover:bg-primary/5 transition-colors cursor-pointer"
                         title={m.contextLength != null ? `${m.name} · ${(m.contextLength / 1000).toFixed(0)}k ctx` : m.name}
                       >
-                        <span className="material-symbols-outlined text-[13px] leading-none">add</span>
-                        <span>{m.id.split("/").pop()}</span>
-                        <ModelTierBadge model={m.id} providerId={providerStorageAlias} isFree={m.isFree} />
+                        <span className="flex min-w-0 items-center gap-1.5">
+                          <span className="material-symbols-outlined shrink-0 text-[14px] leading-none">add</span>
+                          <span className="truncate">{m.id.split("/").pop()}</span>
+                        </span>
+                        <span className="shrink-0">
+                          <ModelTierBadge model={m.id} providerId={providerStorageAlias} isFree={m.isFree} />
+                        </span>
                       </button>
                     ))}
                   </div>
-                </>
+                </div>
               )}
               {suggestedModelsError && (
-                <p className="text-[11px] text-amber-600 dark:text-amber-400 mb-2">{suggestedModelsError}</p>
+                <p className="text-[11px] text-amber-600 dark:text-amber-400">{suggestedModelsError}</p>
               )}
               {paidSuggested.length > 0 && (
-                <>
+                <div>
                   <p className="text-xs text-text-muted mb-2">Other models ({paidSuggested.length}):</p>
-                  <div className="flex flex-wrap gap-2">
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
                     {paidSuggested.map((m) => (
                       <button
                         key={m.id}
@@ -1801,16 +2128,20 @@ export default function ProviderDetailPage() {
                             await handleEnableModel(m.id);
                           }
                         }}
-                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-black/10 dark:border-white/10 text-xs text-text-muted hover:text-primary hover:border-primary/40 hover:bg-primary/5 transition-colors"
+                        className="flex w-full min-w-0 items-center justify-between gap-2 px-3 py-2 rounded-lg border border-black/10 dark:border-white/10 text-xs text-text-muted hover:text-primary hover:border-primary/40 hover:bg-primary/5 transition-colors cursor-pointer"
                         title={m.contextLength != null ? `${m.name} · ${(m.contextLength / 1000).toFixed(0)}k ctx` : m.name}
                       >
-                        <span className="material-symbols-outlined text-[13px] leading-none">add</span>
-                        <span>{m.id.split("/").pop()}</span>
-                        <ModelTierBadge model={m.id} providerId={providerStorageAlias} isFree={m.isFree} />
+                        <span className="flex min-w-0 items-center gap-1.5">
+                          <span className="material-symbols-outlined shrink-0 text-[14px] leading-none">add</span>
+                          <span className="truncate">{m.id.split("/").pop()}</span>
+                        </span>
+                        <span className="shrink-0">
+                          <ModelTierBadge model={m.id} providerId={providerStorageAlias} isFree={m.isFree} />
+                        </span>
                       </button>
                     ))}
                   </div>
-                </>
+                </div>
               )}
             </div>
           );
@@ -1818,18 +2149,18 @@ export default function ProviderDetailPage() {
 
         {/* Disabled models - restorable (not shown for OpenCode V1 and V2 since models return to suggestions) */}
         {disabledDisplayModels.length > 0 && !isOpenCode && (
-          <div className="w-full mt-2">
+          <div className="min-w-0 w-full">
             <p className="text-xs text-text-muted mb-2">Disabled models ({disabledDisplayModels.length}):</p>
-            <div className="flex flex-wrap gap-2">
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
               {disabledDisplayModels.map((m) => (
                 <button
                   key={m.id}
                   onClick={() => handleEnableModel(m.id)}
-                  className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-dashed border-black/10 dark:border-white/10 text-xs text-text-muted hover:text-primary hover:border-primary/40 hover:bg-primary/5 transition-colors"
+                  className="flex w-full min-w-0 items-center gap-1.5 px-3 py-2 rounded-lg border border-dashed border-black/10 dark:border-white/10 text-xs text-text-muted hover:text-primary hover:border-primary/40 hover:bg-primary/5 transition-colors cursor-pointer"
                   title="Restore model"
                 >
-                  <span className="material-symbols-outlined text-[13px]">add</span>
-                  {m.id}
+                  <span className="material-symbols-outlined shrink-0 text-[14px] leading-none">add</span>
+                  <span className="truncate">{m.id}</span>
                 </button>
               ))}
             </div>
@@ -2172,13 +2503,26 @@ export default function ProviderDetailPage() {
 
       {/* Connections */}
       {isFreeNoAuth ? (
-        <NoAuthProxyCard providerId={providerId} />
+        <div className="space-y-3">
+          {pvSyncStatusMsg && (
+            <div className="flex items-center gap-2 p-2.5 rounded-lg border border-emerald-500/30 bg-emerald-500/10 text-xs text-emerald-600 dark:text-emerald-400 font-mono">
+              <span className="material-symbols-outlined text-[16px]">info</span>
+              <span>{pvSyncStatusMsg}</span>
+            </div>
+          )}
+          <NoAuthProxyCard
+            providerId={providerId}
+            onSyncProxy={() => runPvSync("proxy")}
+            onSyncWarp={() => runPvSync("warp")}
+            syncing={pvDirectSyncing}
+          />
+        </div>
       ) : (
         <Card>
           <div className="mb-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
             <h2 className="text-lg font-semibold">Connections</h2>
             <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:gap-4">
-              {connections.length > 0 && (
+              {(
                 <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
                   <Button
                     size="sm"
@@ -2187,9 +2531,9 @@ export default function ProviderDetailPage() {
                     onClick={() => runPvSync("proxy")}
                     disabled={!!pvDirectSyncing}
                     className="bg-blue-500/10 text-blue-600 dark:text-blue-400 border-blue-500/30 hover:bg-blue-500/20"
-                    title="Test & refresh pure-residential egress pool, then rotate per-account proxy binding"
+                    title="Verify live residential proxies (harvest more if low) and bind across this provider"
                   >
-                    {pvDirectSyncing === "proxy" ? "Syncing Proxy Pool..." : "Sync Proxy Pool"}
+                    {pvDirectSyncing === "proxy" ? "Importing Proxy..." : "Import Proxy"}
                   </Button>
                   <Button
                     size="sm"
@@ -2198,9 +2542,9 @@ export default function ProviderDetailPage() {
                     onClick={() => runPvSync("warp")}
                     disabled={!!pvDirectSyncing}
                     className="bg-purple-500/10 text-purple-600 dark:text-purple-400 border-purple-500/30 hover:bg-purple-500/20"
-                    title="Check WARP egress health and rotate the WARP identity if it is dead (no proxy pool changes)"
+                    title="Verify fresh live Cloudflare WARP identity and bind it to this provider"
                   >
-                    {pvDirectSyncing === "warp" ? "Rotating WARP..." : "Rotate WARP"}
+                    {pvDirectSyncing === "warp" ? "Refreshing WARP..." : "Refresh WARP IP"}
                   </Button>
                 </div>
               )}
@@ -2451,9 +2795,9 @@ export default function ProviderDetailPage() {
       <CustomConfigCard providerId={providerId} />
 
       {/* Models */}
-      <Card>
-        <div className="mb-4 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-          <div className="flex items-center gap-3">
+      <Card className="min-w-0">
+        <div className="mb-4 flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+          <div className="flex min-w-0 flex-wrap items-center gap-2.5">
             <h2 className="text-lg font-semibold">
               {"Available Models"}
             </h2>
@@ -2470,51 +2814,75 @@ export default function ProviderDetailPage() {
               </select>
             )}
           </div>
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex w-full flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center lg:w-auto lg:justify-end">
+            {/* Group 1: Static / built-in provider catalog import */}
             <Button
               size="sm"
               variant="secondary"
-              icon={importingProviderModels ? "progress_activity" : "cloud_download"}
+              icon="download"
+              loading={importingProviderModels}
               onClick={handleImportProviderModels}
-              disabled={importingProviderModels}
-              className="w-full sm:w-auto"
-              title="Import all built-in catalog models for this provider"
+              disabled={importingProviderModels || importingUpstreamModels}
+              className="h-8 w-full justify-center whitespace-nowrap sm:w-auto"
+              title="Import all built-in catalog models for this provider (static catalog, not filtered by account/key plan)"
             >
               {importingProviderModels ? "Importing All Provider Models..." : "Import All Provider Models"}
             </Button>
+            {/* Group 2: Live upstream import (auto-matches active account/key plan tier e.g. Free / Pro / Ultra) */}
             {connections.length > 0 && (
               <Button
                 size="sm"
-                variant="secondary"
-                icon={importingUpstreamModels ? "progress_activity" : "sync"}
-                onClick={() => handleImportUpstreamModels()}
-                disabled={importingUpstreamModels}
-                className="w-full sm:w-auto"
-                title="Import models available on the active account (matches the account plan tier)"
+                variant="outline"
+                icon="cloud_sync"
+                loading={importingUpstreamModels}
+                onClick={() => handleImportUpstreamModels(activeUpstreamConnection?.id || null)}
+                disabled={importingUpstreamModels || importingProviderModels}
+                className="h-8 w-full justify-center whitespace-nowrap border-emerald-500/40 bg-emerald-500/15 text-emerald-700 hover:bg-emerald-500/25 hover:border-emerald-500/60 sm:w-auto dark:border-emerald-400/40 dark:bg-emerald-500/20 dark:text-emerald-200 dark:hover:bg-emerald-500/30"
+                title={`Import live upstream models matching active plan${activeUpstreamTier?.label ? ` (${activeUpstreamTier.label})` : ""}`}
               >
-                {importingUpstreamModels ? "Importing Upstream Models..." : "Import Upstream Models"}
+                <span>{importingUpstreamModels ? "Importing Upstream Models..." : "Import Upstream Models"}</span>
+                {activeUpstreamTier?.label && (
+                  <span className="ml-0.5 rounded bg-emerald-600/15 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide text-emerald-800 dark:bg-emerald-300/20 dark:text-emerald-100">
+                    {activeUpstreamTier.label}
+                  </span>
+                )}
               </Button>
-            )}          {!isCompatible && !isOpenCode && (() => {
-            const allIds = [
-              ...models,
-              ...kiloFreeModels.filter((fm) => !models.some((m) => m.id === fm.id)),
-            ].filter((m) => { const k = getModelKind(m); return !k || k === "llm"; }).map((m) => m.id);
-            const activeIds = allIds.filter((id) => !disabledModelIds.includes(id));
-            return (
-              <div className="flex gap-2">
-                {disabledModelIds.length > 0 && (
-                  <Button size="sm" variant="secondary" icon="restart_alt" onClick={handleEnableAll}>
-                    Active All
-                  </Button>
-                )}
-                {activeIds.length > 0 && (
-                  <Button size="sm" variant="secondary" icon="block" onClick={() => handleDisableAll(activeIds)}>
-                    Disable All
-                  </Button>
-                )}
-              </div>
-            );
-          })()}
+            )}
+            {/* Utility actions */}
+            <Button
+              size="sm"
+              variant="secondary"
+              icon="science"
+              loading={probingAllModels}
+              onClick={handleProbeAllModels}
+              disabled={probingAllModels || importingProviderModels || importingUpstreamModels}
+              className="h-8 w-full justify-center whitespace-nowrap sm:w-auto"
+              title="Probe all registered models in Available Models"
+            >
+              {probingAllModels ? "Probing All Models..." : "Probe All Models"}
+            </Button>
+            {!isCompatible && !isOpenCode && (() => {
+              const allIds = [
+                ...models,
+                ...kiloFreeModels.filter((fm) => !models.some((m) => m.id === fm.id)),
+              ].filter((m) => { const k = getModelKind(m); return !k || k === "llm"; }).map((m) => m.id);
+              const activeIds = allIds.filter((id) => !disabledModelIds.includes(id));
+              if (disabledModelIds.length === 0 && activeIds.length === 0) return null;
+              return (
+                <>
+                  {disabledModelIds.length > 0 && (
+                    <Button size="sm" variant="secondary" icon="restart_alt" onClick={handleEnableAll} className="h-8 w-full justify-center sm:w-auto whitespace-nowrap">
+                      Active All
+                    </Button>
+                  )}
+                  {activeIds.length > 0 && (
+                    <Button size="sm" variant="secondary" icon="block" onClick={() => handleDisableAll(activeIds)} className="h-8 w-full justify-center sm:w-auto whitespace-nowrap">
+                      Disable All
+                    </Button>
+                  )}
+                </>
+              );
+            })()}
           </div>
         </div>
         {!!modelsTestError && (
@@ -2603,6 +2971,14 @@ export default function ProviderDetailPage() {
           isOpen={showIFlowCookieModal}
           onSuccess={handleIFlowCookieSuccess}
           onClose={() => setShowIFlowCookieModal(false)}
+        />
+      )}
+      {providerId === "adcode" && (
+        <AdcodeAuthModal
+          isOpen={showAdcodeModal}
+          providerInfo={providerInfo}
+          onSuccess={handleOAuthSuccess}
+          onClose={() => setShowAdcodeModal(false)}
         />
       )}
       <AddApiKeyModal

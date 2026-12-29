@@ -23,7 +23,7 @@ function BrandPanel() {
       <div className="relative">
         <div className="flex items-center gap-3">
           <img
-            src="/favicon.svg"
+            src="/logo.png"
             alt="Aries"
             className="h-11 w-11 rounded-[6px] border border-border-subtle object-cover"
           />
@@ -69,7 +69,7 @@ function CompactBrand() {
   return (
     <div className="lg:hidden flex flex-col items-center text-center mb-8">
       <img
-        src="/favicon.svg"
+        src="/logo.png"
         alt="Aries"
         className="h-16 w-16 rounded-[6px] border border-border-subtle object-contain mb-4"
       />

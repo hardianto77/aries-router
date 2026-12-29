@@ -38,6 +38,16 @@ export default {
   },
   models: [
     // Endpoint formats differ per model, so declare non-chat models explicitly.
+    { id: "deepseek-v4.1-flash-free", name: "DeepSeek V4.1 Flash Free", isFree: true },
+    { id: "big-pickle", name: "Big Pickle Free", isFree: true },
+    { id: "mimo-v2.6-flash-free", name: "MiMo-V2.6-Flash Free", isFree: true },
+    { id: "iceman-free", name: "Iceman Free", isFree: true },
+    { id: "nemotron-3.5-super-vl-free", name: "Nemotron 3.5 Super VL Free", isFree: true },
+    { id: "nemotron-3.5-lightning-free", name: "Nemotron 3.5 Lightning Free", isFree: true },
+    { id: "hy4-flash-free", name: "Hy4 Flash Free", isFree: true },
+    { id: "subq-savant-1.4-free", name: "SubQ Savant 1.4 Free", isFree: true },
+    { id: "muse-ember-1.1-free", name: "Muse Ember 1.1 Free", isFree: true },
+    { id: "flint-v1.1-free", name: "Flint 1.1 Free", isFree: true },
     { id: "muse-spark-1.2-contributor-free", name: "Muse Spark 1.2 Contributor Free", targetFormat: "openai-responses", isFree: true },
     { id: "muse-spark-1.3-contributor-free", name: "Muse Spark 1.3 Contributor Free", targetFormat: "openai-responses", isFree: true },
     { id: "union-alpha", name: "Union Alpha Free", targetFormat: "claude", isFree: true },

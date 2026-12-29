@@ -1,7 +1,7 @@
 import crypto from "crypto";
 import { GLM_OAUTH_CONFIG } from "../constants/oauth.js";
 
-// Zai GLM Coding OAuth - CLI polling flow (mirrors the official
+// Zai GLM Coding OAuth — CLI polling flow (mirrors the official
 // ZCode CLI, apps/zcode-cli packages/adapters/src/auth/cli-oauth.ts +
 // coding-plan-api-key.ts). No PKCE and no local callback server:
 //
@@ -61,7 +61,7 @@ const glm = {
         ok: true,
         data: {
           error: "access_denied",
-          error_description: "Missing ZCode poll token - restart the login flow",
+          error_description: "Missing ZCode poll token — restart the login flow",
         },
       };
     }
@@ -127,13 +127,30 @@ const glm = {
       };
     }
 
-    // ready.accessToken is the Z.AI OAuth token - derive the coding-plan API key
-    const { planApiKey, businessToken } = await resolveCodingPlanApiKey(config, zaiAccessToken);
+    // ready.accessToken is the Z.AI OAuth token — derive the coding-plan API key
+    let planApiKey = "";
+    let businessToken = "";
+    try {
+      const resolved = await resolveCodingPlanApiKey(config, zaiAccessToken);
+      planApiKey = resolved.planApiKey;
+      businessToken = resolved.businessToken;
+    } catch (err) {
+      console.error("[glm-oauth] resolveCodingPlanApiKey failed:", err?.message || err);
+      return {
+        ok: true,
+        data: {
+          error: "access_denied",
+          error_description: `Gagal membuat Z.ai Coding Plan Key: ${err?.message || err}`,
+        },
+      };
+    }
 
     return {
       ok: true,
       data: {
-        access_token: planApiKey,
+        access_token: planApiKey || zaiAccessToken,
+        _zaiAccessToken: zaiAccessToken,
+        _planApiKey: planApiKey,
         _zcodeJwtToken: data.token || "",
         _zaiBusinessToken: businessToken,
         _zaiRefreshToken:
@@ -145,17 +162,22 @@ const glm = {
   mapTokens: (tokens) => {
     const user = tokens._zcodeUser || {};
     const displayName = user.name || user.email || null;
+    const refreshToken = tokens._zaiRefreshToken || tokens._zaiAccessToken || null;
     return {
       accessToken: tokens.access_token,
-      refreshToken: null,
+      refreshToken,
+      expiresIn: 7200,
       email: user.email || null,
       ...(displayName ? { displayName } : {}),
       providerSpecificData: {
         authMethod: "cli_poll",
+        family: "zai",
         username: user.name || undefined,
         userId: user.user_id || undefined,
+        oauthAccessToken: tokens._zaiAccessToken || undefined,
         zcodeJwtToken: tokens._zcodeJwtToken || undefined,
         zaiBusinessToken: tokens._zaiBusinessToken || undefined,
+        planApiKey: tokens._planApiKey || (tokens.access_token && tokens.access_token.includes(".") ? tokens.access_token : undefined),
         ...(tokens._zaiRefreshToken ? { zaiRefreshToken: tokens._zaiRefreshToken } : {}),
       },
     };
@@ -240,7 +262,16 @@ async function exchangeBusinessToken(config, zaiAccessToken) {
 // Business endpoints answer {code, msg, data}; code 0/200 (or absent) = success.
 // data is returned directly (null when missing).
 async function fetchBusinessJson(url, options, label) {
-  const response = await fetch(url, options);
+  const { proxyAwareFetch } = await import("open-sse/utils/proxyFetch.js");
+  const fetchFn = typeof proxyAwareFetch === "function" ? proxyAwareFetch : fetch;
+  const response = await Promise.resolve(
+    fetchFn(url, {
+      ...options,
+      signal: options.signal || AbortSignal.timeout(10000),
+    }),
+  ).catch((err) => {
+    throw new Error(`Z.ai ${label} network error: ${err?.message || err}`);
+  });
   const text = await response.text();
   if (!response.ok) {
     throw new Error(`Z.ai ${label} request failed (HTTP ${response.status}): ${text.slice(0, 200)}`);

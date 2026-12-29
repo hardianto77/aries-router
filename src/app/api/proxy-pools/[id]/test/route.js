@@ -1,9 +1,10 @@
 import { NextResponse } from "next/server";
-import { getProxyPoolById, updateProxyPool } from "@/models";
+import { getProxyPoolById, getProxyPools, updateProxyPool } from "@/models";
+import { testProxyUrl } from "@/lib/network/proxyTest";
+import { probePoolTarget, syncHarvestedToResidentialFiles } from "@/lib/network/harvestCore.js";
+import { fetch as undiciFetch } from "undici";
 
 export const dynamic = "force-dynamic";
-import { testProxyUrl } from "@/lib/network/proxyTest";
-import { fetch as undiciFetch } from "undici";
 
 async function testVercelRelay(relayUrl, timeoutMs = 10000) {
   const controller = new AbortController();
@@ -35,7 +36,7 @@ async function testVercelRelay(relayUrl, timeoutMs = 10000) {
   }
 }
 
-// POST /api/proxy-pools/[id]/test - Test proxy pool entry
+// POST /api/proxy-pools/[id]/test - Test proxy pool entry accurately
 export async function POST(request, { params }) {
   try {
     const { id } = await params;
@@ -45,25 +46,45 @@ export async function POST(request, { params }) {
       return NextResponse.json({ error: "Proxy pool not found" }, { status: 404 });
     }
 
-    const result = proxyPool.type === "vercel" || proxyPool.type === "cloudflare" || proxyPool.type === "deno" || proxyPool.type === "netlify"
-      ? await testVercelRelay(proxyPool.proxyUrl)
-      : await testProxyUrl({ proxyUrl: proxyPool.proxyUrl });
     const now = new Date().toISOString();
+    if (proxyPool.type === "vercel" || proxyPool.type === "cloudflare" || proxyPool.type === "deno" || proxyPool.type === "netlify") {
+      const result = await testVercelRelay(proxyPool.proxyUrl);
+      await updateProxyPool(id, {
+        testStatus: result.ok ? "active" : "error",
+        lastTestedAt: now,
+        lastError: result.ok ? null : (result.error || `Proxy test failed with status ${result.status}`),
+        latencyMs: result.elapsedMs || proxyPool.latencyMs || null,
+        isActive: result.ok,
+      });
+      return NextResponse.json({
+        ok: result.ok,
+        status: result.status,
+        statusText: result.statusText || null,
+        error: result.error || null,
+        elapsedMs: result.elapsedMs || 0,
+        testedAt: now,
+      });
+    }
 
-    await updateProxyPool(id, {
-      testStatus: result.ok ? "active" : "error",
-      lastTestedAt: now,
-      lastError: result.ok ? null : (result.error || `Proxy test failed with status ${result.status}`),
-      isActive: result.ok,
+    const res = await probePoolTarget({
+      poolId: id,
+      strictNoProxyFlag: proxyPool.strictProxy === true || proxyPool.isResidential === true,
     });
+    const probe = res?.probe || {};
+    const allPools = await getProxyPools().catch(() => []);
+    syncHarvestedToResidentialFiles(allPools);
 
     return NextResponse.json({
-      ok: result.ok,
-      status: result.status,
-      statusText: result.statusText || null,
-      error: result.error || null,
-      elapsedMs: result.elapsedMs || 0,
-      testedAt: now,
+      ok: Boolean(probe.ok),
+      status: probe.status || (probe.ok ? 200 : 502),
+      statusText: probe.ok ? "OK" : probe.verdict,
+      error: probe.ok ? null : (probe.reason || "Proxy test failed"),
+      elapsedMs: probe.latencyMs || 0,
+      egressIp: probe.egressIp || null,
+      isResidential: probe.isResidential ?? null,
+      networkClass: probe.networkClass || null,
+      isp: probe.isp || null,
+      testedAt: probe.testedAt || now,
     });
   } catch (error) {
     console.log("Error testing proxy pool:", error);

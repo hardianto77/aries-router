@@ -1,9 +1,15 @@
 import { NextResponse } from "next/server";
-import { getProviderConnectionById, getProviderNodeById } from "@/models";
+import { getProviderConnectionById, getProviderNodeById, updateProviderConnection } from "@/models";
 
 export const dynamic = "force-dynamic";
-import { isOpenAICompatibleProvider, isAnthropicCompatibleProvider } from "@/shared/constants/providers";
-import { GEMINI_CONFIG, ZED_HOSTED_CONFIG } from "@/lib/oauth/constants/oauth";
+import { AI_PROVIDERS, isOpenAICompatibleProvider, isAnthropicCompatibleProvider } from "@/shared/constants/providers";
+import { GEMINI_CONFIG, ANTIGRAVITY_CONFIG, ZED_HOSTED_CONFIG } from "@/lib/oauth/constants/oauth";
+import {
+  extractConnectionTier,
+  resolveAntigravityTier,
+  decodeJwtPlanTier,
+  formatTierLabel,
+} from "@/shared/utils/accountTier";
 import { refreshGoogleToken, refreshCodexToken, updateProviderCredentials } from "@/sse/services/tokenRefresh";
 import { resolveOllamaLocalHost } from "open-sse/config/providers.js";
 import { getModelsByProviderId } from "open-sse/config/providerModels.js";
@@ -14,11 +20,17 @@ import { resolveGrokCliModels } from "open-sse/services/grokCliModels.js";
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
 import { proxyAwareFetch } from "open-sse/utils/proxyFetch.js";
 import { resolveCursorModels } from "open-sse/services/cursorModels.js";
-import { resolveZedModels } from "open-sse/shared/zedAuth.js";
+import { resolveZedModels, fetchZedAuthenticatedUser } from "open-sse/shared/zedAuth.js";
+import { resolveCopilotModels } from "open-sse/services/copilotModels.js";
+import { getGitHubUsage } from "open-sse/services/usage/github.js";
 import { resolveClineModels, resolveClinepassModels } from "open-sse/services/clinepassModels.js";
 import { NOUS_MODELS_URL, normalizeNousModels } from "open-sse/services/nous.js";
+import { resolveMiniMaxModels } from "open-sse/services/minimaxModels.js";
 import codexProvider from "open-sse/providers/registry/codex.js";
+import { fetchGeminiWebModels } from "open-sse/executors/gemini-web.js";
+import { fetchChatGptWebModels } from "open-sse/executors/chatgpt-web.js";
 import { routeLlmtrModel } from "@/lib/llmtrModels";
+import { FILTERS } from "../../suggested-models/filters.js";
 
 const GEMINI_CLI_MODELS_URL = "https://cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels";
 
@@ -30,8 +42,26 @@ const GEMINI_CLI_MODELS_URL = "https://cloudcode-pa.googleapis.com/v1internal:fe
 // that a hung socket cannot pass for progress.
 const MODELS_TIMEOUT_MS = 20000;
 
-function withModelTimeout(init = {}) {
-  return { ...init, signal: AbortSignal.timeout(MODELS_TIMEOUT_MS) };
+function withModelTimeout(init = {}, timeoutMs = MODELS_TIMEOUT_MS) {
+  return { ...init, signal: AbortSignal.timeout(timeoutMs) };
+}
+
+async function fetchModelsResilient(url, init = {}, proxy = null) {
+  const hasProxy = Boolean(proxy && (proxy.connectionProxyEnabled || proxy.vercelRelayUrl));
+  if (!hasProxy) {
+    return await proxyAwareFetch(url, withModelTimeout(init, MODELS_TIMEOUT_MS), null);
+  }
+  try {
+    const res = await proxyAwareFetch(url, withModelTimeout(init, 10000), proxy);
+    if ([407, 502, 503, 504, 524].includes(res.status)) {
+      console.log(`[models] Proxied fetch returned ${res.status} for ${url}; retrying direct`);
+      return await proxyAwareFetch(url, withModelTimeout(init, 10000), null);
+    }
+    return res;
+  } catch (err) {
+    console.log(`[models] Proxied fetch failed for ${url} (${err?.message || err}); retrying direct`);
+    return await proxyAwareFetch(url, withModelTimeout(init, 10000), null);
+  }
 }
 
 // Model discovery must identify as the same Codex CLI version as inference.
@@ -113,44 +143,105 @@ const getStaticProviderModels = (providerId) =>
     name: model.name || model.id,
   }));
 
-// Generic custom resolver for OAuth providers that need refresh-on-401 + token persist.
-// Receives a `fetchFn(token)` and returns parsed models or throws.
-const buildOAuthResolver = ({ refreshFn, fetchFn, parseFn, errorLabel }) => async (connection) => {
-  const { accessToken, refreshToken } = connection;
-  if (!accessToken) {
-    return { error: "No valid token found", status: 401 };
+function resolveConnectionAuthType(connection) {
+  if (connection?.authType) return connection.authType;
+  if (connection?.apiKey && !connection?.accessToken) return "apikey";
+  return "oauth";
+}
+
+function getRegistryModelsConfig(providerId) {
+  const entry = AI_PROVIDERS?.[providerId];
+  const fetcher = entry?.modelsFetcher;
+  if (fetcher?.url && fetcher?.type && typeof FILTERS[fetcher.type] === "function") {
+    return {
+      customResolver: async (connection) => {
+        const isNoAuth = Boolean(entry?.noAuth) || connection?.authType === "none";
+        const skipBearer =
+          isNoAuth ||
+          fetcher.type === "opencode-free" ||
+          fetcher.type === "kilo-free" ||
+          fetcher.type === "freepi";
+        const token = connection?.providerSpecificData?.copilotToken || connection?.accessToken || connection?.apiKey || "";
+        const headers = {
+          "Accept": "application/json",
+          "User-Agent": "aries/0.5 (models-discovery)",
+          ...(fetcher.type === "opencode-free" ? { "x-opencode-client": "cli" } : {}),
+          ...(!skipBearer && token ? { "Authorization": `Bearer ${token}` } : {}),
+        };
+        const proxy = await resolveConnectionProxyConfig(connection?.providerSpecificData || {});
+        const staticModels = getStaticProviderModels(providerId);
+        try {
+          const response = await fetchModelsResilient(fetcher.url, { method: "GET", headers }, proxy);
+          if (!response.ok) {
+            const errorText = await response.text().catch(() => "");
+            if (staticModels.length > 0) {
+              return {
+                models: staticModels,
+                source: "static-fallback",
+                warning: `Live catalog returned HTTP ${response.status}; used static fallback.`,
+              };
+            }
+            return {
+              error: `Failed to fetch models: ${response.status}${errorText ? ` ${errorText.slice(0, 120)}` : ""}`,
+              status: response.status,
+            };
+          }
+          const json = await response.json();
+          const raw = json?.data ?? json?.models ?? json;
+          const input = Array.isArray(raw) ? raw : (typeof raw === "object" && raw !== null ? [raw] : []);
+          const models = FILTERS[fetcher.type](input);
+          if (models.length > 0) {
+            return { models, source: "upstream" };
+          }
+          if (staticModels.length > 0) {
+            return {
+              models: staticModels,
+              source: "static-fallback",
+              warning: "Upstream returned no models; used static fallback.",
+            };
+          }
+          return { models: [], warning: "No upstream models returned." };
+        } catch (err) {
+          if (staticModels.length > 0) {
+            return {
+              models: staticModels,
+              source: "static-fallback",
+              warning: `Live upstream failed (${err?.message || "network error"}); used static fallback.`,
+            };
+          }
+          return { error: `Failed to fetch models: ${err?.message || "network error"}`, status: 502 };
+        }
+      },
+    };
   }
-  let warning;
+  const candidateUrl = entry?.modelsFetcher?.url || entry?.oauth?.validateUrl || entry?.validateUrl;
+  if (!candidateUrl || typeof candidateUrl !== "string") return null;
+  if (!/\/(models|tags)(\?.*)?$/i.test(candidateUrl)) return null;
+  return createOpenAIModelsConfig(candidateUrl);
+}
+
+async function persistConnectionTier(connection, accountTier, extraFields = {}) {
+  if (!connection?.id) return;
+  const psd = connection.providerSpecificData || {};
+  const patch = {};
+  const tierLabel = accountTier?.label || accountTier?.name || accountTier?.id || null;
+  if (tierLabel && psd.accountTier !== tierLabel) {
+    patch.accountTier = tierLabel;
+  }
+  for (const [key, val] of Object.entries(extraFields)) {
+    if (val !== undefined && val !== null && val !== "" && psd[key] !== val) {
+      patch[key] = val;
+    }
+  }
+  if (Object.keys(patch).length === 0) return;
+  const nextPsd = { ...psd, ...patch };
+  connection.providerSpecificData = nextPsd;
   try {
-    let response = await fetchFn(accessToken, connection);
-    if (!response.ok && (response.status === 401 || response.status === 403) && refreshToken) {
-      const refreshed = await refreshFn(connection);
-      if (refreshed?.accessToken) {
-        await updateProviderCredentials(connection.id, {
-          accessToken: refreshed.accessToken,
-          refreshToken: refreshed.refreshToken || refreshToken,
-          expiresIn: refreshed.expiresIn,
-        });
-        connection.accessToken = refreshed.accessToken;
-        if (refreshed.refreshToken) connection.refreshToken = refreshed.refreshToken;
-        response = await fetchFn(refreshed.accessToken, connection);
-      }
-    }
-    if (response.ok) {
-      const data = await response.json();
-      const models = parseFn(data);
-      if (models.length > 0) return { models };
-    } else {
-      const errorText = await response.text();
-      warning = `${errorLabel}: ${response.status} ${errorText}`;
-      console.log(`${errorLabel} (falling back to static):`, errorText);
-    }
-  } catch (error) {
-    warning = `${errorLabel}: ${error.message}`;
-    console.log(`${errorLabel} (falling back to static):`, error.message);
+    await updateProviderConnection(connection.id, { providerSpecificData: nextPsd });
+  } catch (err) {
+    console.log("Failed to persist detected account tier:", err?.message || err);
   }
-  return { models: [], warning };
-};
+}
 
 // Qoder shares one resolver across intl (qoder) and CN (qoder-cn); the
 // credentials carry the connection's provider so qoderModels picks the right
@@ -206,14 +297,82 @@ const PROVIDER_MODELS_CONFIG = {
     parseResponse: (data) => data.data || [],
   },
   claude: {
-    url: "https://api.anthropic.com/v1/models",
-    method: "GET",
-    headers: {
-      "Anthropic-Version": "2023-06-01",
-      "Content-Type": "application/json"
+    customResolver: async (connection) => {
+      const isOAuth = connection.authType === "oauth" || (!connection.apiKey && !!connection.accessToken);
+      const token = isOAuth ? connection.accessToken : (connection.apiKey || connection.accessToken);
+      if (!token) {
+        return { error: "No valid token found", status: 401 };
+      }
+      const proxy = await resolveConnectionProxyConfig(connection.providerSpecificData || {});
+      const headers = {
+        "Anthropic-Version": "2023-06-01",
+        "Content-Type": "application/json",
+        ...(isOAuth
+          ? {
+              "Authorization": `Bearer ${token}`,
+              "anthropic-beta": "oauth-2025-04-20",
+            }
+          : {
+              "x-api-key": token,
+            }),
+      };
+
+      const modelsPromise = proxyAwareFetch(
+        "https://api.anthropic.com/v1/models",
+        withModelTimeout({ method: "GET", headers }),
+        proxy
+      );
+      const profilePromise = isOAuth
+        ? proxyAwareFetch(
+            "https://api.anthropic.com/api/oauth/profile",
+            {
+              method: "GET",
+              headers: {
+                "Authorization": `Bearer ${token}`,
+                "anthropic-beta": "oauth-2025-04-20",
+                "anthropic-version": "2023-06-01",
+                "Content-Type": "application/json",
+              },
+              signal: AbortSignal.timeout(6000),
+            },
+            proxy
+          ).catch(() => null)
+        : Promise.resolve(null);
+
+      const [response, profileRes] = await Promise.all([modelsPromise, profilePromise]);
+      let accountTier = extractConnectionTier(connection);
+      if (profileRes?.ok) {
+        try {
+          const profile = await profileRes.json();
+          const rawTier =
+            profile?.organization?.rate_limit_tier ||
+            profile?.organization?.organization_type ||
+            profile?.account?.subscription_type;
+          const label = formatTierLabel(rawTier);
+          if (label) {
+            accountTier = { id: rawTier, name: rawTier, label };
+            await persistConnectionTier(connection, accountTier, {
+              rateLimitTier: rawTier,
+            });
+          }
+        } catch {
+          /* ignore profile parse error */
+        }
+      }
+
+      if (!response.ok) {
+        const errorText = await response.text();
+        console.log("Error fetching models from claude:", errorText);
+        return { error: `Failed to fetch models: ${response.status}`, status: response.status };
+      }
+
+      const data = await response.json();
+      return {
+        models: data.data || [],
+        source: "upstream",
+        accountTier,
+      };
     },
-    authHeader: "x-api-key",
-    parseResponse: (data) => data.data || []
   },
   gemini: {
     url: "https://generativelanguage.googleapis.com/v1beta/models",
@@ -223,49 +382,158 @@ const PROVIDER_MODELS_CONFIG = {
     parseResponse: (data) => data.models || []
   },
   codex: {
-    customResolver: buildOAuthResolver({
-      refreshFn: (conn) => refreshCodexToken(conn.refreshToken),
-      fetchFn: (token) => fetch(CODEX_MODELS_URL, {
-        method: "GET",
-        headers: {
-          "Content-Type": "application/json",
-          "Accept": "application/json",
-          "Authorization": `Bearer ${token}`,
-          "originator": "codex_cli_rs"
+    customResolver: async (connection) => {
+      const proxy = await resolveConnectionProxyConfig(connection.providerSpecificData || {});
+      const { accessToken, refreshToken } = connection;
+      if (!accessToken) {
+        return { error: "No valid token found", status: 401 };
+      }
+      const doFetch = (bearer) =>
+        proxyAwareFetch(
+          CODEX_MODELS_URL,
+          withModelTimeout({
+            method: "GET",
+            headers: {
+              "Content-Type": "application/json",
+              "Accept": "application/json",
+              "Authorization": `Bearer ${bearer}`,
+              "originator": "codex_cli_rs",
+            },
+          }),
+          proxy
+        );
+
+      let response = await doFetch(accessToken);
+      if (!response.ok && (response.status === 401 || response.status === 403) && refreshToken) {
+        const refreshed = await refreshCodexToken(refreshToken);
+        if (refreshed?.accessToken) {
+          await updateProviderCredentials(connection.id, {
+            accessToken: refreshed.accessToken,
+            refreshToken: refreshed.refreshToken || refreshToken,
+            expiresIn: refreshed.expiresIn,
+          });
+          connection.accessToken = refreshed.accessToken;
+          if (refreshed.refreshToken) connection.refreshToken = refreshed.refreshToken;
+          response = await doFetch(refreshed.accessToken);
         }
-      }),
-      parseFn: parseCodexModels,
-      errorLabel: "Failed to fetch Codex models"
-    })
+      }
+
+      const jwtTier =
+        decodeJwtPlanTier(connection.accessToken) ||
+        decodeJwtPlanTier(connection.idToken) ||
+        extractConnectionTier(connection);
+      if (jwtTier) {
+        await persistConnectionTier(connection, jwtTier, { chatgptPlanType: jwtTier.id });
+      }
+
+      if (!response.ok) {
+        const errorText = await response.text();
+        return {
+          models: [],
+          warning: `Failed to fetch Codex models: ${response.status} ${errorText}`,
+          accountTier: jwtTier,
+        };
+      }
+      const data = await response.json();
+      const models = parseCodexModels(data);
+      return {
+        models,
+        source: models.length > 0 ? "upstream" : "static-fallback",
+        accountTier: jwtTier,
+      };
+    },
   },
   antigravity: {
     customResolver: async (connection) => {
-      // Live per-account catalog: fetchAvailableModels returns the model set
-      // the connected account's plan (free / standard g1-pro / ultra) is
-      // actually entitled to, instead of a hardcoded static list.
-      const AG_FETCH_MODELS_URL = "https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels";
+      // Live per-account catalog: loadCodeAssist reveals the account tier
+      // (free / trial / standard / pro / ultra) and fetchAvailableModels
+      // returns the exact model set that account is entitled to use.
+      const AG_BASE_URL = "https://daily-cloudcode-pa.googleapis.com/v1internal";
       const AG_UA = "antigravity/cli/1.4.5 (aidev_client; os_type=linux; arch=x64; auth_method=consumer)";
       let token = connection.accessToken;
+      const fallbackTier = extractConnectionTier(connection);
       if (!token) {
-        return { models: getStaticProviderModels("antigravity"), warning: "No access token on connection; static catalog." };
+        return {
+          models: getStaticProviderModels("antigravity"),
+          warning: "No access token on connection; static catalog.",
+          source: "static-fallback",
+          accountTier: fallbackTier,
+        };
       }
-      try {
-        const projectId = connection.projectId || connection.providerSpecificData?.projectId;
-        const res = await fetch(AG_FETCH_MODELS_URL, {
+      const proxy = await resolveConnectionProxyConfig(connection.providerSpecificData || {});
+      const projectId = connection.projectId || connection.providerSpecificData?.projectId;
+      const bodyStr = JSON.stringify(projectId ? { project: projectId } : {});
+      const agPost = (endpoint, bearer) => proxyAwareFetch(
+        `${AG_BASE_URL}:${endpoint}`,
+        {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
-            "Authorization": `Bearer ${token}`,
+            "Authorization": `Bearer ${bearer}`,
             "User-Agent": AG_UA,
             "X-Client-Name": "antigravity",
             "X-Client-Version": "1.4.5",
           },
-          body: JSON.stringify(projectId ? { project: projectId } : {}),
+          body: bodyStr,
           signal: AbortSignal.timeout(MODELS_TIMEOUT_MS),
-        });
-        if (res.ok) {
-          const data = await res.json();
-          const raw = Array.isArray(data?.models) ? data.models : (data?.models && typeof data.models === "object" ? Object.entries(data.models).filter(([, i]) => !i?.isInternal).map(([id, i]) => ({ id, ...i })) : []);
+        },
+        proxy
+      );
+
+      let accountTier = fallbackTier;
+      try {
+        let [modelsRes, tierRes] = await Promise.all([
+          agPost("fetchAvailableModels", token),
+          agPost("loadCodeAssist", token).catch(() => null),
+        ]);
+
+        if (!modelsRes.ok && (modelsRes.status === 401 || modelsRes.status === 403) && connection.refreshToken) {
+          const refreshed = await refreshGoogleToken(
+            connection.refreshToken,
+            ANTIGRAVITY_CONFIG.clientId,
+            ANTIGRAVITY_CONFIG.clientSecret
+          );
+          if (refreshed?.accessToken) {
+            await updateProviderCredentials(connection.id, {
+              accessToken: refreshed.accessToken,
+              refreshToken: refreshed.refreshToken || connection.refreshToken,
+              expiresIn: refreshed.expiresIn,
+            });
+            token = refreshed.accessToken;
+            connection.accessToken = refreshed.accessToken;
+            if (refreshed.refreshToken) connection.refreshToken = refreshed.refreshToken;
+            [modelsRes, tierRes] = await Promise.all([
+              agPost("fetchAvailableModels", token),
+              agPost("loadCodeAssist", token).catch(() => null),
+            ]);
+          }
+        }
+
+        if (tierRes?.ok) {
+          try {
+            const sub = await tierRes.json();
+            const parsedTier = resolveAntigravityTier(sub);
+            if (parsedTier) {
+              accountTier = parsedTier;
+              await persistConnectionTier(connection, parsedTier, {
+                currentTierId: parsedTier.id,
+                paidTierId: parsedTier.paidTierId,
+              });
+            }
+          } catch {
+            /* keep fallbackTier */
+          }
+        }
+
+        if (modelsRes.ok) {
+          const data = await modelsRes.json();
+          const raw = Array.isArray(data?.models)
+            ? data.models
+            : (data?.models && typeof data.models === "object"
+                ? Object.entries(data.models)
+                    .filter(([, i]) => !i?.isInternal)
+                    .map(([id, i]) => ({ id, ...i }))
+                : []);
           const models = raw
             .map((item) => {
               const id = item?.id || item?.model || item?.name;
@@ -273,42 +541,85 @@ const PROVIDER_MODELS_CONFIG = {
               return { id, name: item?.displayName || item?.name || id };
             })
             .filter(Boolean);
-          if (models.length > 0) return { models };
-          return { models: getStaticProviderModels("antigravity"), warning: "Upstream returned no models; static catalog." };
+          if (models.length > 0) {
+            return { models, source: "upstream", accountTier };
+          }
+          return {
+            models: getStaticProviderModels("antigravity"),
+            warning: "Upstream returned no models; static catalog.",
+            source: "static-fallback",
+            accountTier,
+          };
         }
-        return { models: getStaticProviderModels("antigravity"), warning: `Upstream ${res.status}; static catalog.` };
+        return {
+          models: getStaticProviderModels("antigravity"),
+          warning: `Upstream ${modelsRes.status}; static catalog.`,
+          source: "static-fallback",
+          accountTier,
+        };
       } catch (error) {
         console.log("antigravity live model fetch failed, static fallback:", error?.message);
-        return { models: getStaticProviderModels("antigravity"), warning: "Live fetch failed; static catalog." };
+        return {
+          models: getStaticProviderModels("antigravity"),
+          warning: "Live fetch failed; static catalog.",
+          source: "static-fallback",
+          accountTier,
+        };
       }
     },
   },
   github: {
-    url: "https://api.githubcopilot.com/models",
-    method: "GET",
-    headers: {
-      "Content-Type": "application/json",
-      "Copilot-Integration-Id": "vscode-chat",
-      "editor-version": "vscode/1.107.1",
-      "editor-plugin-version": "copilot-chat/0.26.7",
-      "user-agent": "GitHubCopilotChat/0.26.7"
+    customResolver: async (connection) => {
+      const proxy = await resolveConnectionProxyConfig(connection.providerSpecificData || {});
+      let accountTier = extractConnectionTier(connection);
+      const credentials = {
+        accessToken: connection.accessToken,
+        refreshToken: connection.refreshToken,
+        providerSpecificData: connection.providerSpecificData || {},
+      };
+
+      const modelsPromise = resolveCopilotModels(credentials, {
+        forceRefresh: true,
+        log: console,
+        onCredentialsRefreshed: async (refreshed) => {
+          if (!refreshed?.copilotToken) return;
+          const nextPsd = {
+            ...(connection.providerSpecificData || {}),
+            copilotToken: refreshed.copilotToken,
+            ...(refreshed.copilotTokenExpiresAt ? { copilotTokenExpiresAt: refreshed.copilotTokenExpiresAt } : {}),
+          };
+          connection.providerSpecificData = nextPsd;
+          await updateProviderConnection(connection.id, { providerSpecificData: nextPsd }).catch(() => {});
+        },
+      }).catch(() => null);
+
+      const usagePromise = connection.accessToken
+        ? getGitHubUsage(connection.accessToken, connection.providerSpecificData || {}, proxy).catch(() => null)
+        : Promise.resolve(null);
+
+      const [result, usage] = await Promise.all([modelsPromise, usagePromise]);
+      if (usage?.plan) {
+        const label = formatTierLabel(usage.plan);
+        if (label) {
+          accountTier = { id: usage.plan, name: usage.plan, label };
+          await persistConnectionTier(connection, accountTier, { copilotPlan: usage.plan });
+        }
+      }
+
+      if (result?.models?.length) {
+        return {
+          models: result.models,
+          source: "upstream",
+          accountTier,
+        };
+      }
+      return {
+        models: getStaticProviderModels("github"),
+        warning: "GitHub Copilot returned no live models; static catalog.",
+        source: "static-fallback",
+        accountTier,
+      };
     },
-    authHeader: "Authorization",
-    authPrefix: "Bearer ",
-    parseResponse: (data) => {
-      if (!data?.data) return [];
-      // Filter out embeddings, non-chat models, and disabled models
-      return data.data
-        .filter(m => m.capabilities?.type === "chat")
-        .filter(m => m.policy?.state !== "disabled") // Only return explicitly enabled models
-        .map(m => ({
-          id: m.id,
-          name: m.name || m.id,
-          version: m.version,
-          capabilities: m.capabilities,
-          isDefault: m.model_picker_enabled === true
-        }));
-    }
   },
   openai: createOpenAIModelsConfig("https://api.openai.com/v1/models"),
   openrouter: createOpenAIModelsConfig("https://openrouter.ai/api/v1/models"),
@@ -353,6 +664,12 @@ const PROVIDER_MODELS_CONFIG = {
   },
   "volcengine-ark": createOpenAIModelsConfig("https://ark.cn-beijing.volces.com/api/coding/v3/models"),
   byteplus: createOpenAIModelsConfig("https://ark.ap-southeast.bytepluses.com/api/coding/v3/models"),
+  minimax: {
+    customResolver: async (conn) => (await resolveMiniMaxModels(conn)) ?? {
+      models: getStaticProviderModels("minimax"),
+      warning: "MiniMax returned no live models; falling back to static catalog.",
+    },
+  },
 
   // OpenAI-compatible API key providers
   deepseek: createOpenAIModelsConfig("https://api.deepseek.com/models"),
@@ -424,11 +741,26 @@ const PROVIDER_MODELS_CONFIG = {
   // Empty/failure yields an explicit warning, never a silent zero list.
   zed: {
     customResolver: async (connection) => {
+      let accountTier = extractConnectionTier(connection);
       try {
-        const result = await resolveZedModels({
+        const creds = {
           accessToken: connection.accessToken,
           providerSpecificData: connection.providerSpecificData || {},
-        }, { config: ZED_HOSTED_CONFIG, forceRefresh: true });
+        };
+        const [result, userInfo] = await Promise.all([
+          resolveZedModels(creds, { config: ZED_HOSTED_CONFIG, forceRefresh: true }),
+          !accountTier
+            ? fetchZedAuthenticatedUser(creds, { config: ZED_HOSTED_CONFIG }).catch(() => null)
+            : Promise.resolve(null),
+        ]);
+        const rawPlan = userInfo?.plan?.plan_v3 || userInfo?.plan?.plan || userInfo?.plan;
+        if (typeof rawPlan === "string" && rawPlan.trim()) {
+          const label = formatTierLabel(rawPlan);
+          if (label) {
+            accountTier = { id: rawPlan, name: rawPlan, label };
+            await persistConnectionTier(connection, accountTier, { zedPlan: rawPlan });
+          }
+        }
         const models = (result?.models || [])
           .filter((m) => m && !m.isDisabled)
           .map((m) => ({
@@ -448,11 +780,11 @@ const PROVIDER_MODELS_CONFIG = {
             supportsStreamingTools: m.supportsStreamingTools,
             supportsParallelToolCalls: m.supportsParallelToolCalls,
           }));
-        if (models.length > 0) return { models };
-        return { models: [], warning: "Zed returned no live models." };
+        if (models.length > 0) return { models, source: "upstream", accountTier };
+        return { models: [], warning: "Zed returned no live models.", accountTier };
       } catch (error) {
         console.log("Failed to fetch Zed models dynamically:", error.message);
-        return { models: [], warning: `Failed to fetch Zed models: ${error.message}` };
+        return { models: [], warning: `Failed to fetch Zed models: ${error.message}`, accountTier };
       }
     },
   },
@@ -536,25 +868,98 @@ const PROVIDER_MODELS_CONFIG = {
   qoder: buildQoderModelsResolver("qoder"),
   "qoder-cn": buildQoderModelsResolver("qoder-cn"),
   "gemini-cli": {
-    customResolver: buildOAuthResolver({
-      refreshFn: (conn) => refreshGoogleToken(conn.refreshToken, GEMINI_CONFIG.clientId, GEMINI_CONFIG.clientSecret),
-      fetchFn: (token, conn) => {
-        const projectId = conn.projectId || conn.providerSpecificData?.projectId;
-        const body = projectId ? { project: projectId } : {};
-        return fetch(GEMINI_CLI_MODELS_URL, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "Authorization": `Bearer ${token}`,
-            "User-Agent": "google-api-nodejs-client/9.15.1",
-            "X-Goog-Api-Client": "google-cloud-sdk vscode_cloudshelleditor/0.1"
-          },
-          body: JSON.stringify(body)
-        });
-      },
-      parseFn: parseGeminiCliModels,
-      errorLabel: "Failed to fetch Gemini CLI models"
-    })
+    customResolver: async (connection) => {
+      const proxy = await resolveConnectionProxyConfig(connection.providerSpecificData || {});
+      let token = connection.accessToken;
+      let accountTier = extractConnectionTier(connection);
+      if (!token) {
+        return { error: "No valid token found", status: 401 };
+      }
+
+      const projectId = connection.projectId || connection.providerSpecificData?.projectId;
+      const bodyStr = JSON.stringify(projectId ? { project: projectId } : {});
+      const gcaHeaders = (bearer) => ({
+        "Content-Type": "application/json",
+        "Authorization": `Bearer ${bearer}`,
+        "User-Agent": "google-api-nodejs-client/9.15.1",
+        "X-Goog-Api-Client": "google-cloud-sdk vscode_cloudshelleditor/0.1",
+      });
+      const gcaPost = (url, bearer, payloadStr) =>
+        proxyAwareFetch(
+          url,
+          withModelTimeout({
+            method: "POST",
+            headers: gcaHeaders(bearer),
+            body: payloadStr,
+          }),
+          proxy
+        );
+
+      const loadBody = JSON.stringify({
+        metadata: {
+          ideType: "IDE_UNSPECIFIED",
+          platform: "PLATFORM_UNSPECIFIED",
+          pluginType: "GEMINI",
+        },
+      });
+
+      let [modelsRes, tierRes] = await Promise.all([
+        gcaPost(GEMINI_CLI_MODELS_URL, token, bodyStr),
+        gcaPost("https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist", token, loadBody).catch(() => null),
+      ]);
+
+      if (!modelsRes.ok && (modelsRes.status === 401 || modelsRes.status === 403) && connection.refreshToken) {
+        const refreshed = await refreshGoogleToken(
+          connection.refreshToken,
+          GEMINI_CONFIG.clientId,
+          GEMINI_CONFIG.clientSecret
+        );
+        if (refreshed?.accessToken) {
+          await updateProviderCredentials(connection.id, {
+            accessToken: refreshed.accessToken,
+            refreshToken: refreshed.refreshToken || connection.refreshToken,
+            expiresIn: refreshed.expiresIn,
+          });
+          token = refreshed.accessToken;
+          connection.accessToken = refreshed.accessToken;
+          if (refreshed.refreshToken) connection.refreshToken = refreshed.refreshToken;
+          [modelsRes, tierRes] = await Promise.all([
+            gcaPost(GEMINI_CLI_MODELS_URL, token, bodyStr),
+            gcaPost("https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist", token, loadBody).catch(() => null),
+          ]);
+        }
+      }
+
+      if (tierRes?.ok) {
+        try {
+          const sub = await tierRes.json();
+          const parsedTier = resolveAntigravityTier(sub);
+          if (parsedTier) {
+            accountTier = parsedTier;
+            await persistConnectionTier(connection, parsedTier, {
+              currentTierId: parsedTier.id,
+              paidTierId: parsedTier.paidTierId,
+            });
+          }
+        } catch {
+          /* keep stored tier */
+        }
+      }
+
+      if (modelsRes.ok) {
+        const data = await modelsRes.json();
+        const models = parseGeminiCliModels(data);
+        if (models.length > 0) {
+          return { models, source: "upstream", accountTier };
+        }
+      }
+      const errText = await modelsRes.text().catch(() => "");
+      return {
+        models: [],
+        warning: `Failed to fetch Gemini CLI models: ${modelsRes.status} ${errText}`.trim(),
+        accountTier,
+      };
+    },
   },
   "grok-cli": {
     customResolver: async (connection) => {
@@ -600,6 +1005,33 @@ const PROVIDER_MODELS_CONFIG = {
       const data = await response.json();
       return { models: parseOpenAIStyleModels(data) };
     }
+  },
+  "gemini-web": {
+    customResolver: async (connection) => {
+      const cookie = connection.apiKey || connection.accessToken || "";
+      if (!cookie) return { models: [], warning: "Missing Gemini Web cookie" };
+      let proxyOptions = null;
+      try { proxyOptions = await resolveConnectionProxyConfig(connection.providerSpecificData || {}); } catch {}
+      const result = await fetchGeminiWebModels(cookie, { proxyOptions, connectionId: connection.id });
+      if (result?.models?.length) {
+        const withAuto = result.models.some((m) => m.id === "gemini-auto")
+          ? result.models
+          : [{ id: "gemini-auto", name: "Gemini Auto (Account Default)", contextLength: 1048576 }, ...result.models];
+        return { models: withAuto.map((m) => ({ contextLength: 1048576, ...m })) };
+      }
+      return { models: [], warning: result?.warning || result?.error || "Gemini Web catalog unavailable; using static catalog." };
+    }
+  },
+  "chatgpt-web": {
+    customResolver: async (connection) => {
+      const credential = connection.apiKey || connection.accessToken || "";
+      if (!credential) return { error: "No valid ChatGPT Web session cookie found", status: 401 };
+      let proxyOptions = null;
+      try { proxyOptions = await resolveConnectionProxyConfig(connection.providerSpecificData || {}); } catch {}
+      const result = await fetchChatGptWebModels(credential, { proxyOptions, connectionId: connection.id, signal: AbortSignal.timeout(12000) });
+      if (result?.models?.length) return { models: result.models };
+      return { models: [], warning: result?.error || "ChatGPT Web live model catalog unavailable; using static catalog." };
+    }
   }
 };
 
@@ -624,18 +1056,19 @@ export async function GET(request, { params }) {
       if (!baseUrl) {
         return NextResponse.json({ error: "No base URL configured for OpenAI compatible provider" }, { status: 400 });
       }
-      const url = `${baseUrl.replace(/\/$/, "")}/models`;
+      const normalizedBaseUrl = baseUrl.replace(/\/$/, "").replace(/\/(chat\/completions|responses)$/i, "");
+      const url = `${normalizedBaseUrl}/models`;
       const proxy = await resolveConnectionProxyConfig(connection.providerSpecificData || {});
-      const response = await proxyAwareFetch(
+      const response = await fetchModelsResilient(
         url,
-        withModelTimeout({
+        {
           method: "GET",
           headers: {
             "Content-Type": "application/json",
             "User-Agent": "aries/0.5 (models-discovery)",
             ...(connection.apiKey ? { "Authorization": `Bearer ${connection.apiKey}` } : {}),
           },
-        }),
+        },
         proxy
       );
 
@@ -659,6 +1092,10 @@ export async function GET(request, { params }) {
       return NextResponse.json({
         provider: connection.provider,
         connectionId: connection.id,
+        authType: resolveConnectionAuthType(connection),
+        accountLabel: connection.name || connection.email || connection.displayName || connection.id,
+        accountTier: extractConnectionTier(connection),
+        source: "upstream",
         models
       });
     }
@@ -680,9 +1117,9 @@ export async function GET(request, { params }) {
 
       const url = `${baseUrl}/models`;
       const proxy = await resolveConnectionProxyConfig(connection.providerSpecificData || {});
-      const response = await proxyAwareFetch(
+      const response = await fetchModelsResilient(
         url,
-        withModelTimeout({
+        {
           method: "GET",
           headers: {
             "Content-Type": "application/json",
@@ -693,7 +1130,7 @@ export async function GET(request, { params }) {
               "Authorization": `Bearer ${connection.apiKey}`,
             } : {}),
           },
-        }),
+        },
         proxy
       );
 
@@ -717,12 +1154,29 @@ export async function GET(request, { params }) {
       return NextResponse.json({
         provider: connection.provider,
         connectionId: connection.id,
+        authType: resolveConnectionAuthType(connection),
+        accountLabel: connection.name || connection.email || connection.displayName || connection.id,
+        accountTier: extractConnectionTier(connection),
+        source: "upstream",
         models
       });
     }
 
-    const config = PROVIDER_MODELS_CONFIG[connection.provider];
+    const config = PROVIDER_MODELS_CONFIG[connection.provider] || getRegistryModelsConfig(connection.provider);
     if (!config) {
+      const staticModels = getStaticProviderModels(connection.provider);
+      if (staticModels.length > 0) {
+        return NextResponse.json({
+          provider: connection.provider,
+          connectionId: connection.id,
+          authType: resolveConnectionAuthType(connection),
+          accountLabel: connection.name || connection.email || connection.displayName || connection.id,
+          accountTier: extractConnectionTier(connection),
+          source: "static-fallback",
+          warning: `Provider ${connection.provider} has no live /models endpoint; used built-in catalog.`,
+          models: staticModels,
+        });
+      }
       return NextResponse.json(
         { error: `Provider ${connection.provider} does not support models listing` },
         { status: 400 }
@@ -750,33 +1204,40 @@ export async function GET(request, { params }) {
       if (result.error) {
         return NextResponse.json({ error: result.error }, { status: result.status || 500 });
       }
+      const inferredSource = result.source || (result.warning && /static/i.test(result.warning) ? "static-fallback" : "upstream");
       return NextResponse.json({
         provider: connection.provider,
         connectionId: connection.id,
+        authType: resolveConnectionAuthType(connection),
+        accountLabel: connection.name || connection.email || connection.displayName || connection.id,
+        accountTier: result.accountTier || extractConnectionTier(connection),
+        source: inferredSource,
         models: result.models,
         ...(result.warning ? { warning: result.warning } : {})
       });
     }
 
-    // Get auth token
-    const token = connection.providerSpecificData?.copilotToken || connection.accessToken || connection.apiKey;
-    if (!token) {
+    // Get auth token (allow empty token for noAuth providers)
+    const isNoAuthProvider = Boolean(AI_PROVIDERS?.[connection.provider]?.noAuth) || connection.authType === "none";
+    const token = connection.providerSpecificData?.copilotToken || connection.accessToken || connection.apiKey || "";
+    if (!token && !isNoAuthProvider) {
       return NextResponse.json({ error: "No valid token found" }, { status: 401 });
     }
 
     // Build request URL
     let url = config.url;
-    if (config.authQuery) {
-      url += `?${config.authQuery}=${token}`;
+    if (config.authQuery && token) {
+      const sep = url.includes("?") ? "&" : "?";
+      url += `${sep}${config.authQuery}=${encodeURIComponent(token)}`;
     }
 
     // Build headers
     const headers = { ...config.headers };
-    if (config.authHeader && !config.authQuery) {
+    if (config.authHeader && !config.authQuery && token) {
       headers[config.authHeader] = (config.authPrefix || "") + token;
     }
 
-    // Make request
+    // Make request (proxy-aware with direct fallback so dead proxy pools do not break discovery)
     const fetchOptions = {
       method: config.method,
       headers
@@ -786,7 +1247,8 @@ export async function GET(request, { params }) {
       fetchOptions.body = JSON.stringify(config.body);
     }
 
-    const response = await fetch(url, withModelTimeout(fetchOptions));
+    const proxy = await resolveConnectionProxyConfig(connection.providerSpecificData || {});
+    const response = await fetchModelsResilient(url, fetchOptions, proxy);
 
     if (!response.ok) {
       const errorText = await response.text();
@@ -803,6 +1265,10 @@ export async function GET(request, { params }) {
     return NextResponse.json({
       provider: connection.provider,
       connectionId: connection.id,
+      authType: resolveConnectionAuthType(connection),
+      accountLabel: connection.name || connection.email || connection.displayName || connection.id,
+      accountTier: extractConnectionTier(connection),
+      source: "upstream",
       models
     });
   } catch (error) {
@@ -813,6 +1279,6 @@ export async function GET(request, { params }) {
       );
     }
     console.log("Error fetching provider models:", error);
-    return NextResponse.json({ error: "Failed to fetch models" }, { status: 500 });
+    return NextResponse.json({ error: error?.message ? `Failed to fetch models: ${error.message}` : "Failed to fetch models" }, { status: 500 });
   }
 }

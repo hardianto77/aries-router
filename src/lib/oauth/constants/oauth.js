@@ -2,7 +2,7 @@
  * OAuth Configuration Constants - static data lives in registry, re-exported here for consumers.
  */
 import { platform, arch } from "os";
-import { ANTIGRAVITY_OAUTH_CLIENT, GOOGLE_OAUTH_CLIENT } from "open-sse/providers/shared.js";
+import { ANTIGRAVITY_OAUTH_CLIENT, GOOGLE_OAUTH_CLIENT, ANTIGRAVITY_IDE_VERSION, ANTIGRAVITY_IDE_USER_AGENT } from "open-sse/providers/shared.js";
 import { PROVIDER_OAUTH, PROVIDERS as REGISTRY_PROVIDERS } from "open-sse/providers/index.js";
 
 /**
@@ -50,6 +50,10 @@ export const IFLOW_CONFIG = { ...PROVIDER_OAUTH["iflow"] };
 export const ANTIGRAVITY_CONFIG = {
   ...ANTIGRAVITY_OAUTH_CLIENT,
   ...PROVIDER_OAUTH["antigravity"],
+  // Hub release the provider fingerprints (see providers/shared.js). Onboarding
+  // and chat both have to quote the same version the official client does.
+  ideVersion: ANTIGRAVITY_IDE_VERSION,
+  loadCodeAssistUserAgent: ANTIGRAVITY_IDE_USER_AGENT,
   loadCodeAssistClientMetadata: JSON.stringify({ ideType: 9, platform: getOAuthPlatformEnum(), pluginType: 2 }),
 };
 
@@ -60,6 +64,9 @@ export const ANTIGRAVITY_CONFIG = {
 export function getOAuthClientMetadata() {
   return { ideType: 9, platform: getOAuthPlatformEnum(), pluginType: 2 };
 }
+
+// Google AI plan (per-user quota) — Authorization Code + PKCE, DPoP-bound refresh token
+export const GOOGLE_AI_PLAN_CONFIG = { ...PROVIDER_OAUTH["google-ai-plan"] };
 
 // OpenAI OAuth Configuration (Authorization Code Flow with PKCE)
 export const OPENAI_CONFIG = { ...PROVIDER_OAUTH["openai"] };
@@ -133,6 +140,12 @@ export const GROK_CLI_CONFIG = { ...PROVIDER_OAUTH["grok-cli"] };
 // Muse - subscription device code flow to auth.meta.com, no refresh
 // (Meta rejects refresh_token grants; the minted Model API key never expires).
 export const MUSE_CONFIG = { ...PROVIDER_OAUTH["muse"] };
+
+export const ZCODE_CONFIG = {
+  ...PROVIDER_OAUTH["zcode"],
+  businessLoginUrl: "https://api.z.ai/api/auth/z/login",
+  clientVersion: "3.17.1",
+};
 
 // Trae (ByteDance marscode) OAuth - authorization_code flow with local callback.
 //   1) POST GetLoginGuidance {loginTraceID} → {Result.LoginHost}
@@ -215,13 +228,8 @@ export const WINDSURF_CONFIG = {
 // refresh grant).
 export const GLM_OAUTH_CONFIG = { ...PROVIDER_OAUTH["glm"] };
 
-// ZCode (Z.ai / BigModel) start-plan lane - business JWT exchange + coding-plan
-// minting. Mirrors the desktop client's ZCode config (clientVersion 3.17.x).
-export const ZCODE_CONFIG = {
-  ...PROVIDER_OAUTH["zcode"],
-  businessLoginUrl: "https://api.z.ai/api/auth/z/login",
-  clientVersion: "3.17.1",
-};
+// OpenCode Console device sign-in — shared by OpenCode Go and OpenCode Zen.
+export const OPENCODE_CONSOLE_CONFIG = { ...PROVIDER_OAUTH["opencode-go"] };
 
 // Zed hosted LLM aggregator - RSA keypair native-app auth (NOT OAuth).
 // Client generates ephemeral RSA-2048 keypair; user signs in at zed.dev/native_app_signin;

@@ -51,6 +51,43 @@ import { resolveSessionId } from "../utils/sessionManager.js";
 import { OverheadTracker } from "../utils/overheadTracker.js";
 import { applyCustomPlugins } from "@/lib/plugins/customPluginsRuntime.js";
 
+function sanitizeToolMessageSequence(messages) {
+  if (!Array.isArray(messages)) return messages;
+  const out = [];
+  let pending = new Set();
+  const flushPending = () => {
+    for (const id of pending) {
+      out.push({ role: "tool", tool_call_id: id, content: "[no tool result was returned for this call; treat as unavailable/failed]" });
+    }
+    pending = new Set();
+  };
+  for (const m of messages) {
+    const role = m && m.role;
+    if (role === "assistant") {
+      flushPending();
+      pending = new Set((m.tool_calls || []).map((tc) => tc && tc.id).filter(Boolean));
+      out.push(m);
+    } else if (role === "tool") {
+      const tid = m.tool_call_id;
+      if (pending.has(tid)) {
+        out.push(m);
+        pending.delete(tid);
+      } else if (!tid && pending.size > 0) {
+        const first = pending.values().next().value;
+        out.push({ role: "tool", tool_call_id: first, content: String(m.content || "").slice(0, 2000) });
+        pending.delete(first);
+      } else {
+        out.push({ role: "user", content: "[tool result " + (tid || "?") + " (no pending call)] " + String(m.content || "").slice(0, 500) });
+      }
+    } else {
+      flushPending();
+      out.push(m);
+    }
+  }
+  flushPending();
+  return out;
+}
+
 /**
  * Core chat handler - shared between SSE and Worker
  * @param {object} options.body - Request body
@@ -78,7 +115,7 @@ export function stripContinuityFields(body) {
   return body;
 }
 
-export async function handleChatCore({ body, stripRefusal = false, modelInfo, credentials, log, onCredentialsRefreshed, onRequestSuccess, onDisconnect, clientRawRequest, connectionId, userAgent, apiKey, ccFilterNaming, rtkEnabled, contextPruningEnabled, maxMessagesLimit, semanticCacheEnabled, semanticCacheTtlHours, semanticCacheMaxEntries, contextPruningLevel, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, kernelEnabled = false, kernelPrompt = "", pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, providerThinking, requestedModel, toolCallFallbackEnabled = true, providerOverrides, signal: clientSignal = null }) {
+export async function handleChatCore({ body, stripRefusal = false, modelInfo, credentials, log, onCredentialsRefreshed, onRequestSuccess, onDisconnect, clientRawRequest, connectionId, userAgent, apiKey, suppressFailedUsageLog = false, ccFilterNaming, rtkEnabled, contextPruningEnabled, maxMessagesLimit, semanticCacheEnabled, semanticCacheTtlHours, semanticCacheMaxEntries, contextPruningLevel, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, kernelEnabled = false, kernelPrompt = "", pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, providerThinking, requestedModel, toolCallFallbackEnabled = true, providerOverrides, signal: clientSignal = null, onSlotRelease = null }) {
   const { provider, model } = modelInfo;
   const requestStartTime = Date.now();
   const overhead = new OverheadTracker();
@@ -291,6 +328,7 @@ export async function handleChatCore({ body, stripRefusal = false, modelInfo, cr
     if (clientTool === "claude") normalizeClaudePassthrough(translatedBody, translatedBody.model);
   } else {
     translatedBody = translateRequest(sourceFormat, targetFormat, upstreamModel, body, stream, credentials, provider, reqLogger, stripList, connectionId, clientTool);
+    if (Array.isArray(translatedBody.messages)) translatedBody.messages = sanitizeToolMessageSequence(translatedBody.messages);
     if (!translatedBody) {
       trackPendingRequest(trackedModel, provider, connectionId, false, true);
       return createErrorResult(HTTP_STATUS.BAD_REQUEST, `Failed to translate request for ${sourceFormat} → ${targetFormat}`);
@@ -465,6 +503,12 @@ export async function handleChatCore({ body, stripRefusal = false, modelInfo, cr
   // system/tools/messages, and a stale anchor costs a full prefix rewrite.
   if (passthrough && clientTool === "claude") anchorClaudeCache(translatedBody);
 
+  let _slotReleased = false;
+  const releaseSlotOnce = () => {
+    if (_slotReleased) return;
+    _slotReleased = true;
+    try { onSlotRelease?.(); } catch {}
+  };
   const executor = getExecutor(provider);
   trackPendingRequest(trackedModel, provider, connectionId, true);
   appendRequestLog({ model: trackedModel, provider, connectionId, status: "PENDING" }).catch(() => { });
@@ -481,9 +525,13 @@ export async function handleChatCore({ body, stripRefusal = false, modelInfo, cr
     signal: clientSignal,
     onDisconnect: (reason) => {
       trackPendingRequest(trackedModel, provider, connectionId, false);
+      releaseSlotOnce();
       if (onDisconnect) onDisconnect(reason);
     },
-    onError: () => trackPendingRequest(trackedModel, provider, connectionId, false),
+    onError: () => {
+      trackPendingRequest(trackedModel, provider, connectionId, false);
+      releaseSlotOnce();
+    },
     log, provider, model, reqTag
   });
 
@@ -557,6 +605,7 @@ export async function handleChatCore({ body, stripRefusal = false, modelInfo, cr
     reqLogger.logTargetRequest(providerUrl, providerHeaders, finalBody);
   } catch (error) {
     trackPendingRequest(trackedModel, provider, connectionId, false, true);
+    releaseSlotOnce();
     appendRequestLog({ model: trackedModel, provider, connectionId, status: `FAILED ${error.name === "AbortError" ? 499 : HTTP_STATUS.BAD_GATEWAY}` }).catch(() => { });
     saveRequestDetail(buildRequestDetail({
       provider, model, connectionId, requestedModel, apiKey,
@@ -568,7 +617,7 @@ export async function handleChatCore({ body, stripRefusal = false, modelInfo, cr
       pxpipe: pxpipeSummary,
       status: "error"
     })).catch(() => { });
-    saveFailedUsage({ provider, model, requestedModel, connectionId, apiKey, endpoint: clientRawRequest?.endpoint, statusCode: error.name === "AbortError" ? 499 : 502 });
+    if (!suppressFailedUsageLog) saveFailedUsage({ provider, model, requestedModel, connectionId, apiKey, endpoint: clientRawRequest?.endpoint, statusCode: error.name === "AbortError" ? 499 : 502 });
 
     if (error.name === "AbortError") {
       streamController.handleError(error);
@@ -688,6 +737,8 @@ export async function handleChatCore({ body, stripRefusal = false, modelInfo, cr
     // overflow or a policy refusal must still reach the caller untouched.
     if (toolCallFallbackEnabled && Array.isArray(translatedBody.tools) && translatedBody.tools.length > 0
         && isToolCallRejection(firstFailure.statusCode, firstFailure.message)) {
+      console.error("[TOOLFALLBACK-DUMP]", JSON.stringify({ statusCode: firstFailure.statusCode, message: String(firstFailure.message || "").slice(0, 800), bodyPreview: JSON.stringify(translatedBody).slice(0, 3000) }).slice(0, 4000));
+      import("node:fs").then((fs) => fs.default.writeFileSync("/tmp/toolfail_" + Date.now() + ".json", JSON.stringify({ statusCode: firstFailure.statusCode, message: String(firstFailure.message || "").slice(0, 500), body: translatedBody }))).catch((e) => console.error("[TOOLFALLBACK-DUMP] fs write failed:", String((e && e.message) || e)))
       for (let level = 1; level <= TOOL_FALLBACK_MAX_LEVEL; level++) {
         const fallbackBody = degradeToolPayload(translatedBody, level);
         if (!fallbackBody) break;
@@ -724,6 +775,7 @@ export async function handleChatCore({ body, stripRefusal = false, modelInfo, cr
 
     if (!toolFallbackRecovered) {
       trackPendingRequest(trackedModel, provider, connectionId, false, true);
+      releaseSlotOnce();
       const { statusCode, message, resetsAtMs } = firstFailure;
       appendRequestLog({ model: trackedModel, provider, connectionId, status: `FAILED ${statusCode}` }).catch(() => { });
       saveRequestDetail(buildRequestDetail({
@@ -736,7 +788,7 @@ export async function handleChatCore({ body, stripRefusal = false, modelInfo, cr
         pxpipe: pxpipeSummary,
         status: "error"
       })).catch(() => { });
-      saveFailedUsage({ provider, model, requestedModel, connectionId, apiKey, endpoint: clientRawRequest?.endpoint, statusCode });
+      if (!suppressFailedUsageLog) saveFailedUsage({ provider, model, requestedModel, connectionId, apiKey, endpoint: clientRawRequest?.endpoint, statusCode });
 
       const errMsg = formatProviderError(new Error(message), provider, model, statusCode);
       if (log?.errorLine) {
@@ -751,7 +803,7 @@ export async function handleChatCore({ body, stripRefusal = false, modelInfo, cr
   const effectiveStripRefusal = Boolean(stripRefusal || body?._stripRefusal || body?._breachStripRefusal);
   const sharedCtx = { provider, model, body, stripRefusal: effectiveStripRefusal, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, requestedModel, clientRawRequest, onRequestSuccess, pxpipe: pxpipeSummary, reqTag, log, pluginResult, semanticCacheEnabled, sourceFormat };
   const appendLog = (extra) => appendRequestLog({ model: trackedModel, provider, connectionId, ...extra }).catch(() => { })
-  const trackDone = () => trackPendingRequest(trackedModel, provider, connectionId, false);
+  const trackDone = () => { trackPendingRequest(trackedModel, provider, connectionId, false); releaseSlotOnce(); };
 
   // If client requested stream, but provider returned a JSON body
   if (clientRequestedStreaming && !isEventStreamResponse(providerResponse, provider)) {
@@ -779,7 +831,8 @@ export async function handleChatCore({ body, stripRefusal = false, modelInfo, cr
       // normal pipeline then reshapes into its own format.
       const sseReplayed = sseResponseFromCompletion(mismatchedBody, providerResponse);
       const { onStreamComplete, streamDetailId } = buildOnStreamComplete({ ...sharedCtx });
-      return handleStreamingResponse({ ...sharedCtx, providerResponse: sseReplayed, sourceFormat, targetFormat: FORMATS.OPENAI, userAgent, reqLogger, toolNameMap, customToolNames, streamController, onStreamComplete, streamDetailId, credentials });
+      const onStreamDone = (...args) => { try { return onStreamComplete(...args); } finally { releaseSlotOnce(); } };
+      return handleStreamingResponse({ ...sharedCtx, providerResponse: sseReplayed, sourceFormat, targetFormat: FORMATS.OPENAI, userAgent, reqLogger, toolNameMap, customToolNames, streamController, onStreamComplete: onStreamDone, streamDetailId, credentials });
     } else {
       const result = await handleNonStreamingResponse({
         ...sharedCtx,
@@ -813,7 +866,8 @@ export async function handleChatCore({ body, stripRefusal = false, modelInfo, cr
 
   // Streaming response
   const { onStreamComplete, streamDetailId } = buildOnStreamComplete({ ...sharedCtx });
-  return handleStreamingResponse({ ...sharedCtx, providerResponse, sourceFormat, targetFormat: providerResponseFormat, userAgent, reqLogger, toolNameMap, customToolNames, streamController, onStreamComplete, streamDetailId, credentials });
+  const onStreamDone = (...args) => { try { return onStreamComplete(...args); } finally { releaseSlotOnce(); } };
+  return handleStreamingResponse({ ...sharedCtx, providerResponse, sourceFormat, targetFormat: providerResponseFormat, userAgent, reqLogger, toolNameMap, customToolNames, streamController, onStreamComplete: onStreamDone, streamDetailId, credentials });
 }
 
 export function isTokenExpiringSoon(expiresAt, bufferMs = 5 * 60 * 1000) {

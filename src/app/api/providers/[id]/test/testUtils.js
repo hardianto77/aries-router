@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { getProviderConnectionById, updateProviderConnection, getProviderNodeById, deleteProviderConnection } from "@/lib/localDb";
+import { getProviderConnectionById, updateProviderConnection, getProviderNodeById, deleteProviderConnection, getSettings } from "@/lib/localDb";
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
 import { readFile as _readFile } from "node:fs/promises";
 import { getProxyPools } from "@/models";
@@ -7,7 +7,10 @@ import { isHarvestManagedPool } from "@/lib/network/harvestCore.js";
 import { testProxyUrl } from "@/lib/network/proxyTest";
 import { isOpenAICompatibleProvider, isAnthropicCompatibleProvider } from "@/shared/constants/providers";
 import { getDefaultModel } from "open-sse/config/providerModels.js";
+import { probeDesearchApiKey } from "open-sse/services/desearch.js";
+import { GOOGLE_AI_PLAN_USER_AGENT } from "open-sse/providers/registry/google-ai-plan.js";
 import { resolveOllamaLocalHost, PROVIDERS } from "open-sse/config/providers.js";
+import { createKimiApiKeyProbe, isKimiApiKeyAccepted } from "open-sse/services/kimi.js";
 import {
   NOUS_VALIDATION_MODEL,
   createNousApiKeyProbe,
@@ -15,6 +18,7 @@ import {
   isNousApiKeyAccepted,
 } from "open-sse/services/nous.js";
 import { refreshNousToken } from "open-sse/services/tokenRefresh.js";
+import { acquireFreePiQueueLock, isFreePiApiKeyConnection, probeFreePiInferenceApiKey } from "open-sse/executors/freepi.js";
 import { CODEX_CLI_VERSION } from "open-sse/config/appConstants.js";
 import { buildKiroIdentityHeaders } from "open-sse/shared/kiroIdentity.js";
 import {
@@ -29,6 +33,7 @@ import {
   CLINE_CONFIG,
   KILOCODE_CONFIG,
   KIMCHI_CONFIG,
+  OPENCODE_CONSOLE_CONFIG,
 } from "@/lib/oauth/constants/oauth";
 import { buildClineHeaders } from "@/shared/utils/clineAuth";
 
@@ -39,6 +44,13 @@ import { buildClineHeaders } from "@/shared/utils/clineAuth";
  * healthy account as dead. The only honest signal is one token of real output.
  */
 async function probeFreePi(connection, effectiveProxy = null) {
+  if (isFreePiApiKeyConnection(connection)) {
+    const probe = await probeFreePiInferenceApiKey(connection?.apiKey, {
+      fetchFn: (url, init) => fetchWithConnectionProxy(url, init, effectiveProxy),
+      signal: AbortSignal.timeout(10000),
+    });
+    return { valid: probe.valid, error: probe.error, refreshed: false };
+  }
   const token = connection?.accessToken || connection?.apiKey;
   if (!token) return { valid: false, error: "Missing FreePI token", refreshed: false };
   try {
@@ -49,7 +61,7 @@ async function probeFreePi(connection, effectiveProxy = null) {
         headers: {
           Authorization: `Bearer ${token}`,
           "Content-Type": "application/json",
-          "x-client-version": process.env.FREEPI_CLI_VERSION || "0.6.28",
+          "x-client-version": process.env.FREEPI_CLI_VERSION || "0.6.45",
           "x-session-id": crypto.randomUUID(),
         },
         body: JSON.stringify({
@@ -77,13 +89,25 @@ async function probeFreePi(connection, effectiveProxy = null) {
 
 // OAuth provider test endpoints
 const OAUTH_TEST_CONFIG = {
+  "google-ai-plan": {
+    url: "https://generativelanguage.googleapis.com/v1alpha/models/gemini-4-hydrogen:getUsagePerUserQuota",
+    method: "GET",
+    authHeader: "Authorization",
+    authPrefix: "Bearer ",
+    extraHeaders: { Accept: "application/json", "User-Agent": GOOGLE_AI_PLAN_USER_AGENT },
+    acceptStatuses: [400],
+    acceptBodyPattern: /not supported for per-user quota|aren't supported for this request|isn't supported for this request/i,
+    refreshable: true,
+  },
+  chatgpt: { checkExpiry: true, refreshable: true },
   adcode: {
     checkExpiry: false,
     refreshable: false,
-    customTest: async (connection) => {
-      const token = connection.apiKey || connection.accessToken || connection.token;
-      if (!token) return { valid: false, error: "No token or credentials found" };
-      return { valid: true };
+    customTest: async (connection, effectiveProxy) => {
+      const { getAdcodeUsage } = await import("open-sse/services/usage/adcode.js");
+      const usage = await getAdcodeUsage(connection, effectiveProxy);
+      if (usage?.message) return { valid: false, error: usage.message };
+      return { valid: true, message: usage?.plan || "ADCode connection verified" };
     },
   },
   claude: { checkExpiry: true, refreshable: true },
@@ -142,14 +166,19 @@ const OAUTH_TEST_CONFIG = {
       if (!psd.tenantUrl && !psd.wsHost) {
         return { valid: false, error: "Missing Quick tenant/account metadata" };
       }
-      const { probeAwsQuickEntitlementsResponse } = await import("open-sse/services/usage/aws-quick.js");
-      const probe = (token) => probeAwsQuickEntitlementsResponse(token, psd, effectiveProxy, {
-        signal: AbortSignal.timeout(45000),
-      });
-      let res = await probe(connection.accessToken).catch(() => null);
+      const { probeAwsQuickEntitlements } = await import("open-sse/services/usage/aws-quick.js");
+      let authErrStatus = null;
+      const probe = (token) => {
+        authErrStatus = null;
+        return probeAwsQuickEntitlements(token, psd, effectiveProxy, {
+          signal: AbortSignal.timeout(45000),
+          onAuthError: (st) => { authErrStatus = st; },
+        });
+      };
+      let resp = await probe(connection.accessToken).catch(() => null);
       let refreshed = false;
       let newTokens = null;
-      if ((!res || res.status === 401 || res.status === 403) && connection.refreshToken) {
+      if ((!resp || authErrStatus === 401 || authErrStatus === 403) && connection.refreshToken) {
         try {
           const { refreshAwsQuickToken } = await import("open-sse/services/tokenRefresh/aws-quick.js");
           const merged = await refreshAwsQuickToken(connection.refreshToken, psd, console);
@@ -161,23 +190,15 @@ const OAUTH_TEST_CONFIG = {
               refreshToken: merged.refreshToken || connection.refreshToken,
               expiresIn: merged.expiresIn,
             };
-            res = await probe(newTokens.accessToken).catch(() => null);
+            resp = await probe(newTokens.accessToken).catch(() => null);
           }
-        } catch { /* fall through to the original response's classification */ }
+        } catch {}
       }
-      if (res && res.ok) return { valid: true, error: null, refreshed, newTokens };
-      if (res && (res.status === 401 || res.status === 403)) {
+      if (resp) return { valid: true, error: null, refreshed, newTokens };
+      if (authErrStatus === 401 || authErrStatus === 403) {
         return { valid: false, error: "Token invalid or revoked", refreshed, newTokens };
       }
-      // Throttling / upstream outage / timeout says nothing about the
-      // credentials: soft success keeps the connection active with a warning.
-      if (res && (res.status === 408 || res.status === 429 || res.status >= 500)) {
-        return { valid: true, warning: `Quick API returned ${res.status} — quota unknown`, refreshed, newTokens };
-      }
-      if (!res) {
-        return { valid: true, warning: "Quick API probe failed or timed out — quota unknown", refreshed, newTokens };
-      }
-      return { valid: false, error: `Quick API returned ${res.status}`, refreshed, newTokens };
+      return { valid: true, warning: "Quick API probe failed or timed out — quota unknown", refreshed, newTokens };
     },
   },
   qoder: {
@@ -217,6 +238,61 @@ const OAUTH_TEST_CONFIG = {
     authPrefix: "Bearer ",
   },
   "codebuddy-cn": { tokenExists: true },
+  "codebuddy-intl": {
+    checkExpiry: false,
+    refreshable: true,
+    customTest: async (connection, effectiveProxy) => {
+      const token = connection.accessToken || connection.apiKey;
+      if (!token) return { valid: false, error: "Missing CodeBuddy Intl token", refreshed: false };
+      try {
+        const { getCodeBuddyIntlUsage } = await import("open-sse/services/usage/codebuddy-cn.js");
+        const usage = await getCodeBuddyIntlUsage(connection.accessToken, connection.apiKey, connection.providerSpecificData, effectiveProxy);
+        if (usage?.signIn === "expired") {
+          return { valid: false, error: usage.message || "CodeBuddy Intl token expired", refreshed: false };
+        }
+        return { valid: true, error: null, refreshed: false, newTokens: null };
+      } catch (err) {
+        return { valid: false, error: err?.message || "CodeBuddy Intl check failed", refreshed: false };
+      }
+    },
+  },
+  opencode: {
+    checkExpiry: false,
+    refreshable: false,
+    customTest: async (connection, effectiveProxy) => {
+      const base = (connection.baseUrl || connection.providerSpecificData?.baseUrl || "https://opencode.ai/zen/v1").replace(/\/$/, "");
+      const headers = connection.apiKey ? { Authorization: `Bearer ${connection.apiKey}` } : {};
+      const res = await fetchWithConnectionProxy(`${base}/models`, { method: "GET", headers, signal: AbortSignal.timeout(15000) }, effectiveProxy).catch(() => null);
+      return { valid: Boolean(res && res.ok), error: res?.ok ? null : `OpenCode HTTP ${res?.status || "unreachable"}`, refreshed: false };
+    },
+  },
+  ovh: {
+    checkExpiry: false,
+    refreshable: false,
+    customTest: async (_connection, effectiveProxy) => {
+      const res = await fetchWithConnectionProxy("https://oai.endpoints.kepler.ai.cloud.ovh.net/v1/models", { method: "GET", signal: AbortSignal.timeout(15000) }, effectiveProxy).catch(() => null);
+      return { valid: Boolean(res && res.ok), error: res?.ok ? null : `OVH HTTP ${res?.status || "unreachable"}`, refreshed: false };
+    },
+  },
+  venice: {
+    checkExpiry: false,
+    refreshable: false,
+    customTest: async (_connection, effectiveProxy) => {
+      const res = await fetchWithConnectionProxy("https://outerface.venice.ai/api/inference/chat", { method: "OPTIONS", signal: AbortSignal.timeout(15000) }, effectiveProxy).catch(() => null);
+      return { valid: Boolean(res && res.status < 500), error: res ? (res.status < 500 ? null : `Venice HTTP ${res.status}`) : "Venice unreachable", refreshed: false };
+    },
+  },
+  mimocode: {
+    checkExpiry: false,
+    refreshable: false,
+    customTest: async (connection, effectiveProxy) => {
+      const hasKey = Boolean(connection?.apiKey || connection?.accessToken);
+      const url = hasKey ? "https://api.xiaomimimo.com/v1/models" : "https://opencode.ai/zen/v1/models";
+      const headers = hasKey ? { Authorization: `Bearer ${connection.apiKey || connection.accessToken}` } : {};
+      const res = await fetchWithConnectionProxy(url, { method: "GET", headers, signal: AbortSignal.timeout(15000) }, effectiveProxy).catch(() => null);
+      return { valid: Boolean(res && res.ok), error: res?.ok ? null : `MimoCode HTTP ${res?.status || "unreachable"}`, refreshed: false };
+    },
+  },
   kimchi: {
     url: KIMCHI_CONFIG.validationUrl || "https://api.cast.ai/v1/llm/openai/supported-providers",
     method: "GET",
@@ -268,8 +344,7 @@ const OAUTH_TEST_CONFIG = {
         }
 
         if (testRes && (testRes.status === 401 || testRes.status === 403) && connection.refreshToken) {
-          const { refreshJetBrainsToken } = await import("open-sse/services/tokenRefresh/providers.js");
-          const refreshed = await refreshJetBrainsToken(connection.refreshToken, connection, console);
+          const refreshed = await refreshProviderCredentials("jetbrains", connection, console);
           if (refreshed?.accessToken && !refreshed.error) {
             const nextJwt = refreshed.providerSpecificData?.grazieJwt || refreshed.accessToken;
             const retryRes = await probeChat(nextJwt).catch(() => null);
@@ -598,7 +673,7 @@ async function refreshOAuthToken(connection) {
       return { accessToken: data.access_token, expiresIn: data.expires_in, refreshToken: data.refresh_token || refreshToken };
     }
 
-    if (provider === "codex" || provider === "grok-cli" || provider === "xai") {
+    if (provider === "codex" || provider === "chatgpt" || provider === "google-ai-plan" || provider === "grok-cli" || provider === "xai" || provider === "opencode-go" || provider === "opencode-zen") {
       return await refreshProviderCredentials(provider, connection, console);
     }
 
@@ -692,9 +767,16 @@ function isTokenExpired(connection) {
   return shouldRefreshCredentials(connection.provider, connection);
 }
 
+const NOAUTH_UTILITY_PROVIDERS = new Set(["ovh", "venice", "opencode", "kilo-free", "gptme", "coqui", "edge-tts", "google-tts", "local-device", "searxng", "tortoise", "veoaifree-web", "devin-cli"]);
+
 async function testOAuthConnection(connection, effectiveProxy = null) {
   const config = OAUTH_TEST_CONFIG[connection.provider];
-  if (!config) return { valid: false, error: "Provider test not supported", refreshed: false };
+  if (!config) {
+    if (connection.authType === "none" || NOAUTH_UTILITY_PROVIDERS.has(connection.provider)) {
+      return { valid: true, error: null, refreshed: false, warning: "No-auth / runtime provider ready" };
+    }
+    return { valid: false, error: "Provider test not supported", refreshed: false };
+  }
 
   if (typeof config.customTest === "function") {
     return await config.customTest(connection, effectiveProxy);
@@ -853,6 +935,9 @@ async function fetchWithConnectionProxy(url, options = {}, effectiveProxy = null
 }
 
 async function testApiKeyConnection(connection, effectiveProxy = null) {
+  if (connection.provider === "desearch") {
+    return probeDesearchApiKey(connection.apiKey, (url, options) => fetchWithConnectionProxy(url, options, effectiveProxy));
+  }
   if (isOpenAICompatibleProvider(connection.provider)) {
     let modelsBase = connection.providerSpecificData?.baseUrl;
     if (!modelsBase) {
@@ -862,9 +947,22 @@ async function testApiKeyConnection(connection, effectiveProxy = null) {
     if (!modelsBase) return { valid: false, error: "Missing base URL" };
     try {
       const res = await fetchWithConnectionProxy(`${modelsBase.replace(/\/$/, "")}/models`, {
-        headers: { "Authorization": `Bearer ${connection.apiKey}` },
+        headers: {
+          "Authorization": `Bearer ${connection.apiKey}`,
+          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36",
+          "Accept": "application/json",
+        },
       }, effectiveProxy);
-      return { valid: res.ok, error: res.ok ? null : "Invalid API key or base URL" };
+      if (res.ok) return { valid: true, error: null };
+      if (res.status === 429 || res.status >= 500) {
+        return { valid: false, error: `Upstream busy/rate-limited (HTTP ${res.status})` };
+      }
+      const errText = await res.text().catch(() => "");
+      const isSuspended = /suspended|invalid.*key|incorrect api key|unauthorized/i.test(errText);
+      return {
+        valid: false,
+        error: isSuspended ? `Invalid API key (${res.status}): ${errText.slice(0, 80)}` : `HTTP ${res.status}: ${errText.slice(0, 80) || "Endpoint rejected check"}`,
+      };
     } catch (err) {
       return { valid: false, error: err.message };
     }
@@ -1010,12 +1108,10 @@ async function testApiKeyConnection(connection, effectiveProxy = null) {
         return { valid, error: valid ? null : "Invalid API key" };
       }
       case "kimi": {
-        const res = await fetchWithConnectionProxy("https://api.kimi.com/coding/v1/messages", {
-          method: "POST",
-          headers: { "x-api-key": connection.apiKey, "anthropic-version": "2023-06-01", "content-type": "application/json" },
-          body: JSON.stringify({ model: "kimi-latest", max_tokens: 1, messages: [{ role: "user", content: "test" }] }),
-        }, effectiveProxy);
-        const valid = res.status !== 401 && res.status !== 403;
+        const probe = createKimiApiKeyProbe(connection.apiKey);
+        const res = await fetchWithConnectionProxy(probe.url, probe.init, effectiveProxy);
+        const bodyText = await res.text().catch(() => "");
+        const valid = isKimiApiKeyAccepted(res.status, bodyText);
         return { valid, error: valid ? null : "Invalid API key" };
       }
       case "alicode":
@@ -1323,6 +1419,22 @@ case "llm7": {
             : "Cookie ditolak oleh Google (IP diblokir atau sesi kedaluwarsa). Pastikan mengikat Proxy Pool.",
         };
       }
+      case "chatgpt-web": {
+        const { probeChatGptAccount } = await import("open-sse/executors/chatgpt-web.js");
+        const probe = await probeChatGptAccount(connection.apiKey, {
+          proxyOptions: effectiveProxy,
+          connectionId: connection.id,
+          signal: AbortSignal.timeout(12000),
+        });
+        if (!probe.valid) {
+          return { valid: false, error: probe.error || "Cookie ChatGPT Web kedaluwarsa atau ditolak chatgpt.com" };
+        }
+        return {
+          valid: true,
+          error: null,
+          ...(probe.changed && probe.cookieString ? { refreshed: true, newTokens: { apiKey: probe.cookieString } } : {}),
+        };
+      }
       case "grok-web": {
         let cookie = connection.apiKey.trim();
         if (cookie.startsWith("{")) {
@@ -1370,7 +1482,7 @@ case "llm7": {
           return { valid: true, error: null };
         }
         if (res && (res.status === 401 || res.status === 403)) {
-          return { valid: false, error: "Token chat.z.ai tidak valid atau kedaluwarsa. Copy ulang token dari localStorage chat.z.ai." };
+          return { valid: false, error: "Invalid or expired chat.z.ai token. Please re-copy the token from chat.z.ai localStorage." };
         }
         return { valid: false, error: res ? `Z.ai test failed (HTTP ${res.status})` : "Connection to chat.z.ai failed or timed out" };
       }
@@ -1501,17 +1613,18 @@ export async function testSingleConnection(id) {
     }
   }
 
-  // Auto-delete invalid key
+  // Auto-delete strictly confirmed invalid/exhausted keys only when enabled in settings
   if (!result.valid && result.error && (
     result.error.toLowerCase().includes("invalid api key") ||
-    result.error.toLowerCase().includes("unauthorized") ||
-    result.error.toLowerCase().includes("forbidden") ||
     result.error.toLowerCase().includes("insufficient_quota") ||
     result.error.toLowerCase().includes("out of credits")
   )) {
     try {
-      await deleteProviderConnection(id);
-      return { valid: false, error: `${result.error} (auto-deleted)`, refreshed: false, latencyMs, testedAt: new Date().toISOString() };
+      const settings = await getSettings();
+      if (settings?.autoDeleteDeadKeys === true || settings?.autoPruneDeadConnections === true) {
+        await deleteProviderConnection(id);
+        return { valid: false, error: `${result.error} (auto-deleted)`, refreshed: false, latencyMs, testedAt: new Date().toISOString() };
+      }
     } catch {}
   }
 

@@ -8,7 +8,7 @@ import {
   requestDeviceCode,
   pollForToken
 } from "@/lib/oauth/providers";
-import { createProviderConnection } from "@/models";
+import { createProviderConnection, getProviderConnectionById, getProviderConnections, updateProviderConnection } from "@/models";
 import { readDesktopPassToken } from "open-sse/shared/mimoAccount.js";
 import {
   startCodexProxy,
@@ -36,6 +36,11 @@ import {
   registerZedSession,
   getZedSessionStatus,
   clearZedSession,
+  startGoogleAiPlanProxy,
+  stopGoogleAiPlanProxy,
+  registerGoogleAiPlanSession,
+  getGoogleAiPlanSessionStatus,
+  clearGoogleAiPlanSession,
   startXiaomiMimoProxy,
   stopXiaomiMimoProxy,
   registerXiaomiMimoSession,
@@ -54,6 +59,13 @@ import {
   registerJetbrainsSession,
   getJetbrainsSessionStatus,
   clearJetbrainsSession,
+  startChatGptProxy,
+  stopChatGptProxy,
+  registerChatGptSession,
+  getChatGptSessionStatus,
+  getChatGptClientId,
+  rememberChatGptClientId,
+  clearChatGptSession,
 } from "@/lib/oauth/utils/server";
 import { detectIdeInstalled } from "@/lib/oauth/utils/ideDetect";
 import { ZED_HOSTED_CONFIG } from "@/lib/oauth/constants/oauth";
@@ -94,6 +106,40 @@ async function completeXaiManualCode(code, state) {
     clearXaiSession(state);
     stopXaiProxy();
     throw err;
+  }
+}
+
+// Reconnect: write the fresh tokens onto an existing connection instead of creating one,
+// so its id, name, priority, isActive and settings (proxy, etc.) survive a re-login.
+async function saveOAuthConnection(provider, data, reconnectConnectionId) {
+  if (!reconnectConnectionId) return createProviderConnection(data);
+  const existing = await getProviderConnectionById(String(reconnectConnectionId));
+  if (!existing || existing.provider !== provider) {
+    const err = new Error("Connection to reconnect not found for this provider");
+    err.code = "RECONNECT_NOT_FOUND";
+    throw err;
+  }
+  const { name, priority, isActive, providerSpecificData, expiresAt, ...tokenFields } = data;
+  // Drop empty values so a provider that omits e.g. email doesn't blank the stored one.
+  const fresh = Object.fromEntries(Object.entries(tokenFields).filter(([, v]) => v != null));
+  return updateProviderConnection(existing.id, {
+    ...fresh,
+    expiresAt,
+    ...(providerSpecificData
+      ? { providerSpecificData: { ...(existing.providerSpecificData || {}), ...providerSpecificData } }
+      : {}),
+  });
+}
+
+// ChatGPT keeps this host's registration on the connection; a stored id lets a
+// fresh sign-in reuse it instead of registering yet another client.
+async function savedChatGptClientId() {
+  try {
+    const connections = await getProviderConnections({ provider: "chatgpt" });
+    const saved = connections.find((c) => /^oaiapp_[A-Za-z0-9_-]+$/.test(c?.providerSpecificData?.clientId || ""));
+    return saved?.providerSpecificData?.clientId || "";
+  } catch {
+    return "";
   }
 }
 
@@ -177,14 +223,14 @@ export async function GET(request, { params }) {
         redirectUri = "http://localhost:62345";
       } else if (!redirectUri) {
         redirectUri = (() => {
-        const configuredBase = process.env.PUBLIC_BASE_URL || process.env.BASE_URL || process.env.NEXT_PUBLIC_BASE_URL;
-        if (configuredBase && !configuredBase.includes("localhost") && !configuredBase.includes("127.0.0.1")) {
-          return `${configuredBase.replace(/\/$/, "")}/callback`;
-        }
-        const host = request.headers.get("x-forwarded-host") || request.headers.get("host") || "";
-        const proto = request.headers.get("x-forwarded-proto") || (host.includes("localhost") ? "http" : request.url.split(":")[0]);
-        const isLocal = host.includes("localhost") || host.includes("127.0.0.1") || host.includes("[::1]");
-        if (!isLocal && host) return `${proto}://${host}/callback`;
+          const configuredBase = process.env.PUBLIC_BASE_URL || process.env.BASE_URL || process.env.NEXT_PUBLIC_BASE_URL;
+          if (configuredBase && !configuredBase.includes("localhost") && !configuredBase.includes("127.0.0.1")) {
+            return `${configuredBase.replace(/\/$/, "")}/callback`;
+          }
+          const host = request.headers.get("x-forwarded-host") || request.headers.get("host") || "";
+          const proto = request.headers.get("x-forwarded-proto") || (host.includes("localhost") ? "http" : request.url.split(":")[0]);
+          const isLocal = host.includes("localhost") || host.includes("127.0.0.1") || host.includes("[::1]");
+          if (!isLocal && host) return `${proto}://${host}/callback`;
           return `${new URL(request.url).origin}/callback`;
         })();
       }
@@ -196,6 +242,12 @@ export async function GET(request, { params }) {
       // is bound to the port the proxy is actually listening on.
       if (provider === "zed") {
         try { const p = new URL(redirectUri).port; if (p) meta.nativeAppPort = p; } catch { /* ignore */ }
+      }
+      // ChatGPT: sign in with this host's issued registration when one is known;
+      // a new dynamic registration is only the first-time path.
+      if (provider === "chatgpt" && !meta.clientId) {
+        const known = getChatGptClientId() || await savedChatGptClientId();
+        if (known) meta.clientId = known;
       }
       if (!getProviderNames().includes(provider === "kimi-coding" ? "kimi" : provider)) {
         return NextResponse.json(
@@ -228,6 +280,25 @@ export async function GET(request, { params }) {
         const result = await startXiaomiMimoProxy();
         return NextResponse.json(result);
       }
+      if (provider === "google-ai-plan") {
+        // RFC 8252 loopback redirect on a random 127.0.0.1 port.
+        const result = await startGoogleAiPlanProxy();
+        return NextResponse.json(result);
+      }
+      if (provider === "chatgpt") {
+        const result = await startChatGptProxy();
+        let serverSide = false;
+        if (result.success) {
+          serverSide = registerChatGptSession({
+            state: searchParams.get("state"),
+            codeVerifier: searchParams.get("code_verifier"),
+            redirectUri: searchParams.get("redirect_uri"),
+            nonce: searchParams.get("nonce"),
+            reconnectConnectionId: searchParams.get("reconnect_connection_id"),
+          });
+        }
+        return NextResponse.json({ ...result, serverSide });
+      }
       if (provider === "aws-quick") {
         const result = await startAwsQuickProxy();
         return NextResponse.json(result);
@@ -245,7 +316,7 @@ export async function GET(request, { params }) {
         return NextResponse.json({ ...result, serverSide });
       }
       if (!["codex", "xai"].includes(provider)) {
-        return NextResponse.json({ error: "Proxy only supported for codex/xai/trae/windsurf/zed/xiaomi-mimo/aws-quick/jetbrains" }, { status: 400 });
+        return NextResponse.json({ error: "Proxy only supported for codex/xai/chatgpt/trae/windsurf/zed/xiaomi-mimo/aws-quick/google-ai-plan" }, { status: 400 });
       }
       const appPort = searchParams.get("app_port");
       if (!appPort) {
@@ -280,10 +351,16 @@ export async function GET(request, { params }) {
       else if (provider === "xiaomi-mimo") session = getXiaomiMimoSessionStatus(state);
       else if (provider === "aws-quick") session = getAwsQuickSessionStatus(state);
       else if (provider === "jetbrains") session = getJetbrainsSessionStatus(state);
-      else return NextResponse.json({ error: "Poll only supported for codex/xai/trae/windsurf/zed/xiaomi-mimo/aws-quick/jetbrains" }, { status: 400 });
+      else if (provider === "google-ai-plan") session = getGoogleAiPlanSessionStatus(state);
+      else if (provider === "chatgpt") session = getChatGptSessionStatus(state);
+      else return NextResponse.json({ error: "Poll only supported for codex/xai/chatgpt/trae/windsurf/zed/xiaomi-mimo/aws-quick/jetbrains/google-ai-plan" }, { status: 400 });
       if (!session) return NextResponse.json({ status: "unknown" });
       if (session.status === "done" || session.status === "error") {
-        const payload = { ...session };
+        // The proxy already persisted (or failed) the exchange — only the id,
+        // status and error are useful to the modal, never the verifier.
+        const payload = provider === "google-ai-plan" || provider === "chatgpt"
+          ? { status: session.status, connectionId: session.connectionId, email: session.email, error: session.error }
+          : { ...session };
         if (provider === "aws-quick") {
           // Like xiaomi-mimo this does not complete server-side: a done session
           // must survive until the client POSTs /exchange — that call clears it.
@@ -309,6 +386,8 @@ export async function GET(request, { params }) {
         else if (provider === "zed") clearZedSession(state);
         else if (provider === "xai") clearXaiSession(state);
         else if (provider === "jetbrains") clearJetbrainsSession(state);
+        else if (provider === "google-ai-plan") clearGoogleAiPlanSession(state);
+        else if (provider === "chatgpt") clearChatGptSession(state);
         else clearCodexSession(state);
         return NextResponse.json(payload);
       }
@@ -324,7 +403,9 @@ export async function GET(request, { params }) {
       else if (provider === "xiaomi-mimo") stopXiaomiMimoProxy();
       else if (provider === "aws-quick") stopAwsQuickProxy();
       else if (provider === "jetbrains") stopJetbrainsProxy();
-      else return NextResponse.json({ error: "Proxy only supported for codex/xai/trae/windsurf/zed/xiaomi-mimo/aws-quick/jetbrains" }, { status: 400 });
+      else if (provider === "google-ai-plan") stopGoogleAiPlanProxy();
+      else if (provider === "chatgpt") stopChatGptProxy();
+      else return NextResponse.json({ error: "Proxy only supported for codex/xai/chatgpt/trae/windsurf/zed/xiaomi-mimo/aws-quick/jetbrains/google-ai-plan" }, { status: 400 });
       return NextResponse.json({ success: true });
     }
 
@@ -374,6 +455,8 @@ export async function GET(request, { params }) {
         "zcode",
         "nous",
         "freepi",
+        "opencode-go",
+        "opencode-zen",
       ];
       let deviceData;
       if (noPkceDeviceProviders.includes(provider)) {
@@ -421,7 +504,15 @@ export async function POST(request, { params }) {
       else if (provider === "windsurf") ok = registerWindsurfSession({ state });
       else if (provider === "zed") ok = registerZedSession({ state, codeVerifier: body?.codeVerifier, systemId: body?.systemId });
       else if (provider === "aws-quick") ok = !!getAwsQuickSessionStatus(state); // session registered at /authorize
-      else return NextResponse.json({ error: "register-session only supported for trae/windsurf/zed/aws-quick" }, { status: 400 });
+      else if (provider === "google-ai-plan") {
+        ok = registerGoogleAiPlanSession({
+          state,
+          codeVerifier: body?.codeVerifier,
+          redirectUri: body?.redirectUri,
+          reconnectConnectionId: body?.reconnectConnectionId,
+        });
+      }
+      else return NextResponse.json({ error: "register-session only supported for trae/windsurf/zed/aws-quick/google-ai-plan" }, { status: 400 });
       return NextResponse.json({ success: ok });
     }
 
@@ -456,7 +547,7 @@ export async function POST(request, { params }) {
     }
 
     if (action === "exchange") {
-      const { code, redirectUri, codeVerifier, state, meta, systemId } = body;
+      const { code, redirectUri, codeVerifier, state, meta, systemId, reconnectConnectionId } = body;
 
       // Xiaomi MiMo: no token exchange needed — the callback already decrypted the sk.
       // Just read the session result and create the connection.
@@ -603,8 +694,56 @@ export async function POST(request, { params }) {
         }
       }
 
+      // ChatGPT (SIWC): a pasted callback belongs to the attempt that started
+      // it, so its verifier and nonce come from the server-side session — never
+      // from the page that happens to submit the paste. A pasted raw token
+      // (eyJ…) skips this and falls through to the access-token path below.
+      if (provider === "chatgpt" && !(typeof code === "string" && code.startsWith("eyJ") && code.includes("."))) {
+        const session = state ? getChatGptSessionStatus(state) : null;
+        if (!session) {
+          return NextResponse.json(
+            { error: "This ChatGPT sign-in expired or was already completed. Start sign-in again." },
+            { status: 400 }
+          );
+        }
+        if (session.status === "done") {
+          return NextResponse.json({
+            success: true,
+            connection: { id: session.connectionId, provider, email: session.email },
+          });
+        }
+        if (!code) {
+          return NextResponse.json({ error: "No authorization code received" }, { status: 400 });
+        }
+        if (meta?.clientId) rememberChatGptClientId(meta.clientId);
+        const tokenData = await exchangeTokens(provider, code, session.redirectUri, session.codeVerifier, state, {
+          ...(meta || {}),
+          clientId: meta?.clientId || getChatGptClientId() || undefined,
+          nonce: session.nonce,
+        });
+        const connection = await saveOAuthConnection(provider, {
+          provider,
+          authType: "oauth",
+          ...tokenData,
+          expiresAt: tokenData.expiresIn ? new Date(Date.now() + tokenData.expiresIn * 1000).toISOString() : null,
+          testStatus: tokenData.isActive === false ? "unavailable" : "active",
+        }, reconnectConnectionId);
+        session.status = "done";
+        session.connectionId = connection.id;
+        session.email = connection.email;
+        return NextResponse.json({
+          success: true,
+          connection: {
+            id: connection.id,
+            provider: connection.provider,
+            email: connection.email,
+            displayName: connection.displayName,
+          },
+        });
+      }
+
       // Detect if "code" is actually a raw JWT access token (starts with eyJ)
-      if (provider !== "jetbrains" && code && code.startsWith("eyJ") && code.includes(".")) {
+      if (code && code.startsWith("eyJ") && code.includes(".")) {
         const { extractCodexAccountInfo } = await import("@/lib/oauth/providers");
         const info = extractCodexAccountInfo(code);
 
@@ -660,7 +799,7 @@ export async function POST(request, { params }) {
       });
 
       // Save to database
-      const connection = await createProviderConnection({
+      const connection = await saveOAuthConnection(provider, {
         provider,
         authType: "oauth",
         ...tokenData,
@@ -668,12 +807,7 @@ export async function POST(request, { params }) {
           ? new Date(Date.now() + tokenData.expiresIn * 1000).toISOString() 
           : null,
         testStatus: "active",
-      });
-
-      if (provider === "jetbrains") {
-        if (state) clearJetbrainsSession(state);
-        stopJetbrainsProxy();
-      }
+      }, reconnectConnectionId);
 
       return NextResponse.json({ 
         success: true, 
@@ -687,7 +821,7 @@ export async function POST(request, { params }) {
     }
 
     if (action === "poll") {
-      const { deviceCode, codeVerifier, extraData } = body;
+      const { deviceCode, codeVerifier, extraData, reconnectConnectionId } = body;
 
       if (!deviceCode) {
         return NextResponse.json({ error: "Missing device code" }, { status: 400 });
@@ -701,7 +835,7 @@ export async function POST(request, { params }) {
       // no longer be exchanged" AFTER a successful browser login — the OAuth
       // device code is single-use, so the failed attempt burned it. They now
       // fall through to the PKCE branch below, which forwards codeVerifier.
-      const noPkceProviders = ["github", "kimi", "kimi-coding", "kilocode", "codebuddy-cn", "codebuddy-intl", "glm", "zcode", "grok-cli", "muse", "nous", "freepi"];
+      const noPkceProviders = ["github", "kimi", "kimi-coding", "kilocode", "codebuddy-cn", "codebuddy-intl", "glm", "zcode", "grok-cli", "muse", "nous", "freepi", "opencode-go", "opencode-zen"];
       let result;
       if (noPkceProviders.includes(provider)) {
         // kimi needs extraData._kimiDeviceId for stable X-Msh-Device-Id (CLIProxyAPI parity)
@@ -730,7 +864,7 @@ export async function POST(request, { params }) {
       if (result.success) {
         // Save to database (legacy kimi-coding OAuth → dual-auth kimi)
         const providerId = provider === "kimi-coding" ? "kimi" : provider;
-        const connection = await createProviderConnection({
+        const connection = await saveOAuthConnection(providerId, {
           provider: providerId,
           authType: "oauth",
           ...result.tokens,
@@ -738,7 +872,7 @@ export async function POST(request, { params }) {
             ? new Date(Date.now() + result.tokens.expiresIn * 1000).toISOString() 
             : null,
           testStatus: "active",
-        });
+        }, reconnectConnectionId);
 
         return NextResponse.json({ 
           success: true, 
@@ -777,6 +911,6 @@ export async function POST(request, { params }) {
     return NextResponse.json({ error: "Unknown action" }, { status: 400 });
   } catch (error) {
     console.log("OAuth POST error:", error);
-    return NextResponse.json({ error: error.message }, { status: 500 });
+    return NextResponse.json({ error: error.message }, { status: error.code === "RECONNECT_NOT_FOUND" ? 404 : 500 });
   }
 }

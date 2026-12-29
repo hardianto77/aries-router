@@ -48,11 +48,29 @@ async function normalizeProxyPoolId(proxyPoolId) {
   return { proxyPoolId: normalizedId };
 }
 
-// GET /api/providers - List all connections
+// GET /api/providers - List connections (supports ?provider=<id>, ?summary=1, ?light=1)
 export async function GET(request) {
-  const light = (() => { try { const { searchParams } = new URL(request.url); return searchParams.get("light") === "1"; } catch { return false; } })();
+  const { light, summary, providerFilter } = (() => {
+    try {
+      const { searchParams } = new URL(request.url);
+      return {
+        light: searchParams.get("light") === "1",
+        summary: searchParams.get("summary") === "1",
+        providerFilter: (searchParams.get("provider") || "").trim() || null,
+      };
+    } catch {
+      return { light: false, summary: false, providerFilter: null };
+    }
+  })();
   try {
-    const connections = await getProviderConnections();
+    const summaryCacheKey = "__ariesProvidersSummaryCache";
+    if (summary && !providerFilter && !light) {
+      const c = globalThis[summaryCacheKey];
+      if (c && Date.now() - c.at < 10000) {
+        return NextResponse.json(c.body, { headers: { "Cache-Control": "private, max-age=5" } });
+      }
+    }
+    const connections = await getProviderConnections(providerFilter ? { provider: providerFilter } : {});
 
     // Build nodeNameMap for compatible providers (id → name)
     let nodeNameMap = {};
@@ -64,8 +82,30 @@ export async function GET(request) {
     } catch { }
 
     // Hide sensitive fields, enrich name for compatible providers
+    const nowMs = Date.now();
     const safeConnections = light
       ? connections.map(c => ({ id: c.id, provider: c.provider, name: c.name || nodeNameMap[c.provider] || c.provider, isActive: c.isActive !== false }))
+      : summary
+      ? connections.map(c => {
+          const out = {
+            id: c.id,
+            provider: c.provider,
+            authType: c.authType,
+            name: c.name || nodeNameMap[c.provider] || c.providerSpecificData?.nodeName || c.provider,
+            isActive: c.isActive !== false,
+            testStatus: c.testStatus,
+            lastErrorAt: c.lastErrorAt || null,
+            lastError: c.lastError ? String(c.lastError).slice(0, 90) : null,
+            lastErrorType: c.lastErrorType || null,
+            errorCode: c.errorCode ?? null,
+          };
+          for (const [k, v] of Object.entries(c)) {
+            if (k.startsWith("modelLock_") && v && new Date(v).getTime() > nowMs) {
+              out[k] = v;
+            }
+          }
+          return out;
+        })
       : connections.map(c => {
       const isCompatible = isOpenAICompatibleProvider(c.provider) || isAnthropicCompatibleProvider(c.provider);
       const name = isCompatible
@@ -77,8 +117,17 @@ export async function GET(request) {
       };
     });
 
-    const opencodeBinPath = findOpencodeBinary();
+    if (globalThis.__ariesOpencodeBinPath === undefined) {
+      globalThis.__ariesOpencodeBinPath = findOpencodeBinary() || null;
+    }
+    const opencodeBinPath = globalThis.__ariesOpencodeBinPath;
     const opencodeInstalled = Boolean(opencodeBinPath);
+
+    if (summary && !providerFilter && !light) {
+      const body = { connections: safeConnections, opencodeInstalled };
+      globalThis[summaryCacheKey] = { at: Date.now(), body };
+      return NextResponse.json(body, { headers: { "Cache-Control": "private, max-age=5" } });
+    }
 
     return NextResponse.json({
       connections: safeConnections,

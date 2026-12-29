@@ -1,7 +1,7 @@
 import { createErrorResult, parseUpstreamError, formatProviderError } from "../utils/error.js";
 import { HTTP_STATUS } from "../config/runtimeConfig.js";
 import { refreshWithRetry } from "../services/tokenRefresh.js";
-import { getExecutor } from "../executors/index.js";
+import * as executorsMod from "../executors/index.js";
 import { getImageAdapter } from "./imageProviders/index.js";
 import { urlToBase64 } from "./imageProviders/_base.js";
 import { proxyAwareFetch } from "../utils/proxyFetch.js";
@@ -38,6 +38,7 @@ export async function handleImageGenerationCore({
   proxyOptions: customProxyOptions = null,
   onCredentialsRefreshed,
   onRequestSuccess,
+  onUsage,
 }) {
   const { provider, model } = modelInfo;
 
@@ -135,7 +136,7 @@ export async function handleImageGenerationCore({
   let requestBody;
 
   try {
-    url = adapter.buildUrl(model, credentials);
+    url = adapter.buildUrl(model, credentials, body);
     requestBody = await adapter.buildBody(model, body);
     headers = adapter.buildHeaders(credentials, requestBody, model, body);
   } catch (error) {
@@ -158,7 +159,9 @@ export async function handleImageGenerationCore({
   }
 
   // Handle 401/403 — try token refresh (skipped for noAuth providers)
-  const executor = getExecutor(provider);
+  const executor = await (Object.hasOwn(executorsMod, "getExecutorAsync")
+    ? executorsMod.getExecutorAsync(provider)
+    : executorsMod.getExecutor(provider));
   if (
     !executor?.noAuth &&
     !adapter.noAuth &&
@@ -179,7 +182,7 @@ export async function handleImageGenerationCore({
       try {
         const retryBody = await adapter.buildBody(model, body);
         const retryHeaders = adapter.buildHeaders(credentials, retryBody, model, body);
-        const retryUrl = adapter.buildUrl(model, credentials);
+        const retryUrl = adapter.buildUrl(model, credentials, body);
         providerResponse = await proxyAwareFetch(retryUrl, {
           method: "POST",
           headers: retryHeaders,
@@ -209,6 +212,7 @@ export async function handleImageGenerationCore({
         log,
         streamToClient,
         onRequestSuccess,
+        onUsage,
         url,
         requestBody,
         model,
@@ -252,6 +256,7 @@ export async function handleImageGenerationCore({
             "Content-Type": mime,
             "Content-Disposition": `inline; filename="image.${fmt === "jpeg" ? "jpg" : fmt}"`,
             "Access-Control-Allow-Origin": "*",
+            ...adapter.binaryResponseHeaders?.(finalBody),
           },
         }),
       };

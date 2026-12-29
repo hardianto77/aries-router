@@ -8,6 +8,9 @@ import { convertResponsesApiFormat } from "../translator/formats/responsesApi.js
 import { createResponsesApiTransformStream } from "../transformer/responsesTransformer.js";
 import { convertResponsesStreamToJson } from "../transformer/streamToJsonConverter.js";
 import { SSE_HEADERS_CORS } from "../utils/sseConstants.js";
+import { HTTP_STATUS } from "../config/runtimeConfig.js";
+import { createErrorResult } from "../utils/error.js";
+import { ResponsesJsonIdleTimeoutError } from "../utils/responsesJsonIdleTimeout.js";
 
 /**
  * Handle /v1/responses request
@@ -22,7 +25,7 @@ import { SSE_HEADERS_CORS } from "../utils/sseConstants.js";
  * @param {string} options.connectionId - Connection ID for usage tracking
  * @returns {Promise<{success: boolean, response?: Response, status?: number, error?: string}>}
  */
-export async function handleResponsesCore({ body, modelInfo, credentials, log, onCredentialsRefreshed, onRequestSuccess, onDisconnect, connectionId }) {
+export async function handleResponsesCore({ body, modelInfo, credentials, log, onCredentialsRefreshed, onRequestSuccess, onDisconnect, connectionId, signal = null }) {
   // Convert Responses API format to Chat Completions format
   const convertedBody = convertResponsesApiFormat(body);
 
@@ -43,6 +46,7 @@ export async function handleResponsesCore({ body, modelInfo, credentials, log, o
     onRequestSuccess,
     onDisconnect,
     connectionId,
+    signal,
     sourceFormatOverride: "openai-responses"
   });
 
@@ -70,6 +74,9 @@ export async function handleResponsesCore({ body, modelInfo, credentials, log, o
         })
       };
     } catch (error) {
+      if (error instanceof ResponsesJsonIdleTimeoutError) {
+        return createErrorResult(HTTP_STATUS.GATEWAY_TIMEOUT, error.message);
+      }
       console.error("[Responses API] Stream-to-JSON conversion failed:", error);
       return {
         success: false,

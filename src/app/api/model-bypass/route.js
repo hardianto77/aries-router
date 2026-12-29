@@ -112,6 +112,7 @@ export async function POST(request) {
       position: body.position || "system_prepend",
       normalizeTriggers: body.normalizeTriggers === true,
       stripRefusal: body.stripRefusal === true,
+      armorWithKernel: body.armorWithKernel === true,
       blockNoneSafety: body.blockNoneSafety === true,
       syncToHermes: body.syncToHermes === true,
       content: body.content,

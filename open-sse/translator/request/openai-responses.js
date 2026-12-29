@@ -54,11 +54,47 @@ export function openaiResponsesToOpenAIRequest(model, body, stream, credentials)
     return "";
   };
 
+  // Responses image parts may carry `image_url` as a string, an `{ url }` object, or only a
+  // `file_id`. Chat Completions wants a real URL / data URL, so resolve the reference and
+  // validate it before forwarding — otherwise the upstream parses `file_id` as a MIME type
+  // and 400s with "Invalid MIME type. Only image types are supported."
+  const normalizeImageUrl = (ref) => {
+    if (typeof ref === "string") return ref.trim();
+    if (ref && typeof ref === "object" && typeof ref.url === "string") return ref.url.trim();
+    return "";
+  };
+  const isUsableImageUrl = (url) => {
+    if (!url) return false;
+    if (url.startsWith("data:")) return /^data:image\/[a-z0-9.+-]+;base64,/i.test(url);
+    if (/^https?:\/\//i.test(url)) return true;
+    // Local refs the gateway can't resolve (file-xxxx, blob:, sandbox:/…) are dropped.
+    return false;
+  };
+
   const attachPendingReasoning = (msg) => {
     if (pendingReasoning) msg.reasoning_content = pendingReasoning;
     if (pendingReasoningEncrypted) msg.encrypted_content = pendingReasoningEncrypted;
     pendingReasoning = "";
     pendingReasoningEncrypted = "";
+  };
+
+  // Push the buffered assistant turn only when it carries at least one usable tool_call.
+  // Hosted/nameless items (Codex "request_user_input", web_search, image_generation)
+  // create the shell then `continue` before pushing any tool_call, leaving
+  // `tool_calls: []`. A following role:"tool" message then trips strict validators with
+  // "messages with role 'tool' must be a response to a preceeding message with 'tool_calls'".
+  const flushAssistant = () => {
+    if (!currentAssistantMsg) return;
+    if (Array.isArray(currentAssistantMsg.tool_calls) && currentAssistantMsg.tool_calls.length === 0) {
+      const hasContent = currentAssistantMsg.content != null && currentAssistantMsg.content !== "";
+      if (!hasContent) {
+        currentAssistantMsg = null;
+        return;
+      }
+      delete currentAssistantMsg.tool_calls;
+    }
+    result.messages.push(currentAssistantMsg);
+    currentAssistantMsg = null;
   };
 
   for (const item of inputItems) {
@@ -68,10 +104,7 @@ export function openaiResponsesToOpenAIRequest(model, body, stream, credentials)
 
     if (itemType === RESPONSES_ITEM.MESSAGE) {
       // Flush any pending assistant message with tool calls
-      if (currentAssistantMsg) {
-        result.messages.push(currentAssistantMsg);
-        currentAssistantMsg = null;
-      }
+      flushAssistant();
       // Flush pending tool results
       if (pendingToolResults.length > 0) {
         for (const tr of pendingToolResults) {
@@ -86,7 +119,12 @@ export function openaiResponsesToOpenAIRequest(model, body, stream, credentials)
           if (c.type === RESPONSES_ITEM.INPUT_TEXT) return { type: OPENAI_BLOCK.TEXT, text: c.text };
           if (c.type === RESPONSES_ITEM.OUTPUT_TEXT) return { type: OPENAI_BLOCK.TEXT, text: c.text };
           if (c.type === RESPONSES_ITEM.INPUT_IMAGE) {
-            const url = c.image_url || c.file_id || "";
+            const url = normalizeImageUrl(c.image_url ?? c.file_id);
+            // A bare file_id (or empty/relative ref) is not a fetchable image and strict
+            // upstreams answer 400 "Invalid MIME type. Only image types are supported."
+            if (!isUsableImageUrl(url)) {
+              return { type: OPENAI_BLOCK.TEXT, text: "[image omitted: unresolved reference]" };
+            }
             return { type: OPENAI_BLOCK.IMAGE_URL, image_url: { url, detail: c.detail || "auto" } };
           }
           return c;
@@ -128,10 +166,7 @@ export function openaiResponsesToOpenAIRequest(model, body, stream, credentials)
     }
     else if (itemType === RESPONSES_ITEM.FUNCTION_CALL_OUTPUT || itemType === RESPONSES_ITEM.CUSTOM_TOOL_CALL_OUTPUT) {
       // Flush assistant message first if exists
-      if (currentAssistantMsg) {
-        result.messages.push(currentAssistantMsg);
-        currentAssistantMsg = null;
-      }
+      flushAssistant();
       // Flush any pending tool results first
       if (pendingToolResults.length > 0) {
         for (const tr of pendingToolResults) {
@@ -164,14 +199,47 @@ export function openaiResponsesToOpenAIRequest(model, body, stream, credentials)
   }
 
   // Flush remaining
-  if (currentAssistantMsg) {
-    result.messages.push(currentAssistantMsg);
-  }
+  flushAssistant();
   if (pendingToolResults.length > 0) {
     for (const tr of pendingToolResults) {
       result.messages.push(tr);
     }
   }
+
+  // Repair orphaned tool results: a role:"tool" message is only legal directly after an
+  // assistant message advertising its id in tool_calls. Context compaction, pruned
+  // function_call items or nameless hosted calls can strand a result without its parent,
+  // and strict upstreams then reject the whole conversation. Flatten those into a user
+  // message instead of dropping the data.
+  const repairOrphanToolResults = () => {
+    let activeIds = new Set();
+    const out = [];
+    for (const msg of result.messages) {
+      if (!msg || typeof msg !== "object") continue;
+      if (msg.role === ROLE.ASSISTANT) {
+        activeIds = new Set();
+        if (Array.isArray(msg.tool_calls)) {
+          if (msg.tool_calls.length === 0) delete msg.tool_calls;
+          else for (const tc of msg.tool_calls) if (tc?.id) activeIds.add(tc.id);
+        }
+      }
+      if (msg.role === ROLE.TOOL) {
+        const known = msg.tool_call_id && activeIds.has(msg.tool_call_id);
+        if (!known) {
+          const text = typeof msg.content === "string" ? msg.content : JSON.stringify(msg.content ?? "");
+          out.push({
+            role: ROLE.USER,
+            content: `Tool output (${msg.tool_call_id || "unknown"}):\n${text}`
+          });
+          continue;
+        }
+        activeIds.delete(msg.tool_call_id);
+      }
+      out.push(msg);
+    }
+    result.messages = out;
+  };
+  repairOrphanToolResults();
 
   // Convert tools format.
   // Responses API supports "hosted" tools (e.g. { type: "request_user_input" }) that carry no
@@ -237,6 +305,39 @@ export function openaiResponsesToOpenAIRequest(model, body, stream, credentials)
     if (result.max_tokens === undefined) result.max_tokens = result.max_output_tokens;
     delete result.max_output_tokens;
   }
+
+  // Responses-only structured-output / verbosity envelope. Chat Completions has no
+  // `text` param at all, and strict validators (JetBrains, Groq, Mistral) answer
+  // 400 "Unknown parameter: 'text'" for every single turn. Salvage the useful part —
+  // a json_schema format maps onto response_format — then drop the envelope.
+  if (result.text !== undefined) {
+    const fmt = typeof result.text === "object" && result.text ? result.text.format : null;
+    if (fmt && typeof fmt === "object" && result.response_format === undefined) {
+      if (fmt.type === "json_schema" && fmt.schema) {
+        result.response_format = {
+          type: "json_schema",
+          json_schema: {
+            name: fmt.name || "response",
+            schema: fmt.schema,
+            ...(fmt.strict !== undefined ? { strict: fmt.strict } : {}),
+          },
+        };
+      } else if (fmt.type === "json_object") {
+        result.response_format = { type: "json_object" };
+      }
+    }
+    delete result.text;
+  }
+
+  // Remaining Responses-only params: no Chat Completions equivalent, strict
+  // upstreams reject the unknown keys outright.
+  delete result.truncation;
+  delete result.previous_response_id;
+  delete result.conversation;
+  delete result.background;
+  delete result.max_tool_calls;
+  delete result.context_management;
+  delete result.prompt;
 
   delete result.input;
   delete result.instructions;

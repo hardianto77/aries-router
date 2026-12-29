@@ -4,6 +4,7 @@
 
 import { checkFallbackError, formatRetryAfter } from "./accountFallback.js";
 import { parseModel } from "./model.js";
+import { classifyClaudeError } from "../utils/claudeCloaking.js";
 import { unavailableResponse } from "../utils/error.js";
 import { getCapabilitiesForModel } from "../providers/capabilities.js";
 import { extractTextContent } from "../translator/formats/gemini.js";
@@ -354,6 +355,165 @@ export function isZeroContentResponse(data) {
  * @param {number|string} [options.comboStickyLimit=1] - Requests per combo model before switching
  * @returns {Promise<Response>}
  */
+function interleaveByProvider(models) {
+  if (!Array.isArray(models) || models.length <= 2) return models;
+  const buckets = new Map();
+  for (const m of models) {
+    const slash = typeof m === "string" ? m.indexOf("/") : -1;
+    const p = slash > 0 ? m.slice(0, slash) : m;
+    if (!buckets.has(p)) buckets.set(p, []);
+    buckets.get(p).push(m);
+  }
+  const out = [];
+  let progressed = true;
+  while (progressed) {
+    progressed = false;
+    for (const q of buckets.values()) {
+      if (q.length > 0) {
+        out.push(q.shift());
+        progressed = true;
+      }
+    }
+  }
+  return out;
+}
+
+async function handleParallelRaceChat({ body, models, handleSingleModel, log, comboName, strategy }) {
+  const isHedge = strategy === "hedge";
+  const maxInFlight = Math.min(3, models.length);
+  const initialLanes = isHedge ? 1 : Math.min(2, models.length);
+  const hedgeStepMs = isHedge ? 900 : 1200;
+
+  let nextIdx = 0;
+  let settledCount = 0;
+  let resolved = false;
+  let lastError = null;
+  let lastStatus = null;
+  let earliestRetryAfter = null;
+  const inFlight = new Map();
+
+  return new Promise((resolve) => {
+    let hedgeTimer = null;
+
+    const cleanup = () => {
+      if (hedgeTimer) {
+        clearInterval(hedgeTimer);
+        hedgeTimer = null;
+      }
+      for (const ac of inFlight.values()) {
+        try { ac.abort(); } catch {}
+      }
+      inFlight.clear();
+    };
+
+    const finishWithError = () => {
+      if (resolved) return;
+      resolved = true;
+      cleanup();
+      const allDisabled = lastError && lastError.toLowerCase().includes("no credentials");
+      const status = allDisabled ? 503 : (lastStatus || 503);
+      const msg = lastError || "All combo models unavailable";
+      if (earliestRetryAfter) {
+        const retryHuman = formatRetryAfter(earliestRetryAfter);
+        log.warn("COMBO", `[PARALLEL] All models failed | ${msg} (${retryHuman})`);
+        resolve(unavailableResponse(status, msg, earliestRetryAfter, retryHuman));
+        return;
+      }
+      log.warn("COMBO", `[PARALLEL] All models failed | ${msg}`);
+      resolve(new Response(
+        JSON.stringify({ error: { message: msg } }),
+        { status, headers: { "Content-Type": "application/json" } }
+      ));
+    };
+
+    const launchNext = () => {
+      if (resolved) return;
+      while (!resolved && nextIdx < models.length && inFlight.size < maxInFlight) {
+        const idx = nextIdx++;
+        const modelStr = models[idx];
+        const ac = new AbortController();
+        inFlight.set(idx, ac);
+        log.info("COMBO", `[PARALLEL] Launching lane ${idx + 1}/${models.length}: ${modelStr}`);
+
+        Promise.resolve()
+          .then(() => handleSingleModel(deepCopyBody(body), modelStr, ac.signal))
+          .then(async (result) => {
+            if (resolved) {
+              try { result?.body?.cancel?.(); } catch {}
+              return;
+            }
+            if (result && result.ok) {
+              const hasMore = idx < models.length - 1 || inFlight.size > 1;
+              const contentType = result.headers?.get?.("content-type") || "";
+              if (hasMore && contentType.includes("application/json")) {
+                try {
+                  const peekBody = await result.clone().json();
+                  if (isZeroContentResponse(peekBody)) {
+                    log.warn("COMBO", `[PARALLEL] ${modelStr} returned HTTP 200 zero content, skipping`);
+                    lastError = "Zero usable content";
+                    lastStatus = 200;
+                    throw new Error("Zero usable content");
+                  }
+                } catch (e) {
+                  if (e?.message === "Zero usable content") throw e;
+                }
+              }
+              resolved = true;
+              inFlight.delete(idx);
+              log.info("COMBO", `[PARALLEL] Winner: ${modelStr} (combo="${comboName || ""}")`);
+              cleanup();
+              resolve(result);
+              return;
+            }
+
+            let errorText = result?.statusText || "";
+            let retryAfter = null;
+            try {
+              const errorBody = await result.clone().json();
+              errorText = errorBody?.error?.message || errorBody?.error || errorBody?.message || errorText;
+              retryAfter = errorBody?.retryAfter || null;
+            } catch {}
+            if (retryAfter && (!earliestRetryAfter || new Date(retryAfter) < new Date(earliestRetryAfter))) {
+              earliestRetryAfter = retryAfter;
+            }
+            if (typeof errorText !== "string") {
+              try { errorText = JSON.stringify(errorText); } catch { errorText = String(errorText); }
+            }
+            lastError = errorText || String(result?.status || 503);
+            if (!lastStatus && result?.status) lastStatus = result.status;
+            log.warn("COMBO", `[PARALLEL] Lane ${modelStr} failed (${result?.status || "?"})`);
+            throw new Error(lastError);
+          })
+          .catch((err) => {
+            if (resolved) return;
+            if (!lastError) lastError = err?.message || String(err);
+            if (!lastStatus) lastStatus = 500;
+            inFlight.delete(idx);
+            settledCount++;
+            if (settledCount >= models.length) {
+              finishWithError();
+            } else {
+              launchNext();
+            }
+          });
+      }
+    };
+
+    for (let k = 0; k < initialLanes; k++) {
+      launchNext();
+    }
+    if (!resolved && nextIdx < models.length) {
+      hedgeTimer = setInterval(() => {
+        if (resolved || nextIdx >= models.length) {
+          if (hedgeTimer) { clearInterval(hedgeTimer); hedgeTimer = null; }
+          return;
+        }
+        launchNext();
+      }, hedgeStepMs);
+    }
+  });
+}
+
 export async function handleComboChat({ body, models, handleSingleModel, log, comboName, comboStrategy, comboStickyLimit = 1, autoSwitch = true, resolveQuotaOrder = null }) {
   // Apply rotation strategy if enabled
   let rotatedModels = models;
@@ -379,6 +539,20 @@ export async function handleComboChat({ body, models, handleSingleModel, log, co
     }
   }
   
+  if (comboStrategy === "parallel" || comboStrategy === "hedge") {
+    const parallelOrder = interleaveByProvider(
+      getRotatedModels(rotatedModels, `${comboName || ""}:parallel`, "round-robin", 1)
+    );
+    return handleParallelRaceChat({
+      body,
+      models: parallelOrder,
+      handleSingleModel,
+      log,
+      comboName,
+      strategy: comboStrategy,
+    });
+  }
+
   let lastError = null;
   let earliestRetryAfter = null;
   let lastStatus = null;
@@ -440,23 +614,31 @@ export async function handleComboChat({ body, models, handleSingleModel, log, co
 
       // Check if should fallback to next model
       const { provider } = parseModel(modelStr);
-      let { shouldFallback, cooldownMs } = checkFallbackError(result.status, errorText, 0, provider);
+      const claudeError = provider === "claude"
+        ? classifyClaudeError(result.status, errorText, result.headers)
+        : null;
+      let { shouldFallback, cooldownMs, requestScoped } = claudeError
+        ? {
+            shouldFallback: !claudeError.requestScoped,
+            cooldownMs: claudeError.cooldownMs || 0,
+            requestScoped: claudeError.requestScoped === true,
+          }
+        : checkFallbackError(result.status, errorText, 0, provider);
 
       // In a model combo, if one model returns 4xx (e.g. 400 Bad Request / unsupported params),
       // we STILL want the combo to advance to the next candidate model so the user gets a working answer! (Commit 5cdcddf)
-      if (!shouldFallback && result.status >= 400 && result.status < 500) {
+      if (!shouldFallback && !requestScoped && result.status >= 400 && result.status < 500) {
         shouldFallback = true;
       }
 
-      if (!shouldFallback) {
+      if (!shouldFallback && !requestScoped) {
         log.warn("COMBO", `Model ${modelStr} failed (no fallback)`, { status: result.status });
         return result;
       }
 
-      // For transient errors (503/502/504), wait for cooldown before falling through
-      // so a briefly-overloaded provider gets a chance to recover rather than being
-      // skipped immediately (fixes: combo falls through on transient 503)
-      if (cooldownMs && cooldownMs > 0 && cooldownMs <= 5000 &&
+      // Only pause transiently when on the last fallback candidate; if more backups exist, failover immediately
+      const hasMoreModels = i < rotatedModels.length - 1;
+      if (!hasMoreModels && cooldownMs && cooldownMs > 0 && cooldownMs <= 5000 &&
           (result.status === 503 || result.status === 502 || result.status === 504)) {
         log.info("COMBO", `Model ${modelStr} transient ${result.status}, waiting ${cooldownMs}ms before next`);
         await new Promise(r => setTimeout(r, cooldownMs));

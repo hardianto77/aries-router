@@ -26,11 +26,6 @@ async function lookupLocal(hostname) {
   }
 }
 
-/**
- * Create an Undici dispatcher for HTTP/HTTPS or SOCKS5/SOCKS5H proxies.
- * Keeps TCP/CONNECT timeout tight (3.5s) for fast dead-proxy failover while
- * allowing realistic headersTimeout (45s) for slow-thinking LLM responses.
- */
 export async function createProxyDispatcher(options) {
   const url = new URL(options.uri);
   const modes = url.searchParams.getAll("dns");
@@ -38,25 +33,25 @@ export async function createProxyDispatcher(options) {
   if (modes.length && (!socks5 || modes.length !== 1 || !["local", "remote"].includes(modes[0]))) {
     throw dnsModeError();
   }
+  if (url.protocol === "socks5h:") {
+    url.protocol = "socks5:";
+  }
   const { ProxyAgent, Socks5ProxyAgent } = await import("undici");
+  const isLoopback = url.hostname === "127.0.0.1" || url.hostname === "localhost";
   const agentOptions = {
     ...options,
-    connect: { timeout: 2500, ecdhCurve: TLS_ECDH_CURVE, ...(options.connect || {}) },
+    uri: url.toString(),
+    connect: { timeout: isLoopback ? 5000 : 3000, ecdhCurve: TLS_ECDH_CURVE, ...(options.connect || {}) },
     requestTls: { ecdhCurve: TLS_ECDH_CURVE, ...(options.requestTls || {}) },
-    headersTimeout: options.headersTimeout || 25000,
+    headersTimeout: options.headersTimeout || 20000,
+    bodyTimeout: options.bodyTimeout || 60000,
+    keepAliveTimeout: 10000,
+    keepAliveMaxTimeout: 30000,
+    pipelining: 1,
     maxHeaderSize: 64 * 1024,
   };
-  if (!socks5) return new ProxyAgent(agentOptions);
-
-  const socksOpts = {
-    connectTimeout: options.connect?.timeout || 3000,
-    headersTimeout: options.headersTimeout || 25000,
-    bodyTimeout: options.bodyTimeout || 60000,
-  };
-
   if (modes[0] !== "local") {
-    if (url.protocol === "socks5h:") url.protocol = "socks5:";
-    return new Socks5ProxyAgent(url.toString(), socksOpts);
+    return new ProxyAgent(agentOptions);
   }
 
   class LocalDnsSocksProxyAgent extends Socks5ProxyAgent {
@@ -67,6 +62,5 @@ export async function createProxyDispatcher(options) {
     }
   }
   url.searchParams.delete("dns");
-  if (url.protocol === "socks5h:") url.protocol = "socks5:";
-  return new LocalDnsSocksProxyAgent(url.toString(), socksOpts);
+  return new LocalDnsSocksProxyAgent(url.toString(), options);
 }

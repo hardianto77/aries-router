@@ -6,16 +6,10 @@ import {
   listDashboardJobs,
   DASHBOARD_JOB_POLL_MS,
 } from "@/lib/db/dashboardJobs";
-// Importing this module registers the operation handlers.
-import "@/lib/db/dashboardJobHandlers";
+import { getDashboardJobHandler } from "@/lib/db/dashboardJobHandlers";
 
 export const dynamic = "force-dynamic";
 
-// POST /api/dashboard-jobs - start a server-side dashboard operation.
-//
-// The operation runs on the server and survives the browser closing; the
-// dashboard polls for progress and can leave. Same shape as
-// /api/proxy-pools/import-jobs, generalised past the one hardcoded operation.
 export async function POST(request) {
   let body;
   try {
@@ -29,10 +23,14 @@ export async function POST(request) {
     return NextResponse.json({ error: "kind is required" }, { status: 400 });
   }
 
+  const handler = getDashboardJobHandler(kind);
+  if (!handler) {
+    return NextResponse.json({ error: `Unknown job kind: ${kind}` }, { status: 400 });
+  }
+
   try {
-    const title = typeof body?.title === "string" ? body.title : "";
-    const { jobId } = createDashboardJob(kind, body?.payload || {}, title);
-    return NextResponse.json({ jobId, pollMs: DASHBOARD_JOB_POLL_MS }, { status: 202 });
+    const job = await createDashboardJob(kind, body?.payload || {}, handler);
+    return NextResponse.json({ jobId: job.id, pollMs: DASHBOARD_JOB_POLL_MS }, { status: 202 });
   } catch (error) {
     return NextResponse.json(
       { error: error?.message || "Could not start the operation" },
@@ -41,8 +39,6 @@ export async function POST(request) {
   }
 }
 
-// GET /api/dashboard-jobs?id=... - one job's progress.
-// GET /api/dashboard-jobs (no id) - every live job, for the notification bell.
 export async function GET(request) {
   const { searchParams } = new URL(request.url);
   const id = searchParams.get("id");
@@ -59,7 +55,6 @@ export async function GET(request) {
   return NextResponse.json({ jobs, pollMs: DASHBOARD_JOB_POLL_MS });
 }
 
-// DELETE /api/dashboard-jobs?id=... - stop a running job.
 export async function DELETE(request) {
   const { searchParams } = new URL(request.url);
   const id = searchParams.get("id");

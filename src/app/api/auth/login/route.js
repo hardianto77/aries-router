@@ -146,7 +146,7 @@ export async function POST(request) {
         tokenLimit: keyObj.tokenLimit || 0,
       });
 
-      const homePath = firstAllowedPage(permissions);
+      const homePath = "/public/usage";
       return NextResponse.json(
         { success: true, role: "apikey", mustChangePassword: false, homePath },
         { headers: NO_STORE_HEADERS }

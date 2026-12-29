@@ -28,7 +28,18 @@ function appPath(...segments) {
 try {
   const _hooksPath = appPath("scripts", "auth-guard-hooks.mjs");
   if (fs.existsSync(_hooksPath)) {
-    require("node:module").register(pathToFileURL(_hooksPath).href);
+    const _nm = require("node:module");
+    if (typeof _nm.registerHooks === "function") {
+      import(pathToFileURL(_hooksPath).href).then((h) => {
+        if (typeof h.resolveSync === "function" && typeof h.loadSync === "function") {
+          _nm.registerHooks({ resolve: h.resolveSync, load: h.loadSync });
+        } else {
+          _nm.register(pathToFileURL(_hooksPath).href);
+        }
+      }).catch(() => _nm.register(pathToFileURL(_hooksPath).href));
+    } else {
+      _nm.register(pathToFileURL(_hooksPath).href);
+    }
   }
 } catch (e) {
   console.warn("[custom-server] eager auth hooks register:", e && e.message ? e.message : e);

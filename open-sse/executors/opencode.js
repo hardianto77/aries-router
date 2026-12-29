@@ -477,21 +477,24 @@ export class OpenCodeExecutor extends BaseExecutor {
     }, { signal: options.signal, proxyUrl });
     // wreq-js tunnels the proxy itself; adapters that cannot must stay on undici.
     directFetch.proxyCapable = true;
-    const run = () => super.execute({ ...args, credentials, directFetch });
+    let activeCredentials = credentials;
+    let sessionRetries = 0;
 
     // The free lane sheds load with 429 "The inference service is overloaded.
     // Please try again later." even after the request passes the TLS gate, and
-    // the OpenCode CLI retries it. Match that behaviour here: inspect a clone of
-    // the body (a stream, so never read the original), retry transient overloads
-    // with backoff, and hand back every other response untouched.
+    // the OpenCode CLI retries it. Also re-mint a fresh canonical session inline
+    // up to 2 times when our own minted session hits FreeUsageLimitError/403.
     for (let attempt = 1; ; attempt++) {
-      const result = await run();
+      const result = await super.execute({ ...args, credentials: activeCredentials, directFetch });
       const rejection = await classifyRejection(result?.response);
       if (rejection === "session") {
-        // A client-supplied native session is not ours to replace; this only
-        // drops ids we minted, so the next request starts on a fresh one.
-        if (forgetOpencodeSession(credentials[SESSION_FIELD])) {
-          args.log?.debug?.("SESSION", `OpenCode ${result.response.status}: dropped cached session, next request re-mints`);
+        const dropped = forgetOpencodeSession(activeCredentials[SESSION_FIELD]);
+        if (dropped && sessionRetries < 2 && !args.signal?.aborted) {
+          sessionRetries += 1;
+          result.response.body?.cancel?.().catch?.(() => {});
+          activeCredentials = this.prepareRequestCredentials({ ...args, credentials: args.credentials });
+          args.log?.debug?.("SESSION", `OpenCode ${result.response.status}: rotated session inline (${sessionRetries}/2)`);
+          continue;
         }
         return result;
       }

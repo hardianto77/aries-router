@@ -1,3 +1,4 @@
+
 import PropTypes from "prop-types";
 import { CapacityBadges, ModelTierBadge } from "@/shared/components";
 
@@ -16,8 +17,8 @@ export default function ModelRow({ model, fullModel, alias, copied, onCopy, test
     : undefined;
 
   return (
-    <div className={`group w-full sm:w-auto min-w-0 max-w-full rounded-lg border px-3 py-2 ${borderColor} hover:bg-sidebar/50`}>
-      <div className="flex min-w-0 items-center gap-2">
+    <div className={`group flex h-full w-full min-w-0 max-w-full items-center rounded-lg border px-3 py-2.5 ${borderColor} hover:bg-sidebar/50`}>
+      <div className="flex w-full min-w-0 items-center gap-2">
         <span
           className="material-symbols-outlined shrink-0 text-base leading-none select-none"
           style={iconColor ? { color: iconColor } : undefined}
@@ -25,9 +26,18 @@ export default function ModelRow({ model, fullModel, alias, copied, onCopy, test
           {testStatus === "ok" ? "check_circle" : testStatus === "error" ? "cancel" : "smart_toy"}
         </span>
         <div className="flex min-w-0 flex-1 flex-col gap-1">
-          <code className="w-fit max-w-full break-all rounded bg-sidebar px-1.5 py-0.5 font-mono text-xs text-text-muted sm:max-w-[360px] sm:truncate leading-normal">{displayModel}</code>
-          <span className="flex min-w-0 items-center text-[9px] gap-1.5 pl-0.5 flex-wrap leading-none">
-            {model.name && <span className="break-all sm:truncate text-[9px] italic text-text-muted/70 leading-none">{model.name}</span>}
+          <code
+            title={displayModel}
+            className="block w-fit max-w-full truncate rounded bg-sidebar px-1.5 py-0.5 font-mono text-xs text-text-muted leading-normal"
+          >
+            {displayModel}
+          </code>
+          <span className="flex min-w-0 items-center gap-1.5 pl-0.5 text-[9px] flex-wrap leading-none">
+            {model.name && (
+              <span title={model.name} className="max-w-full truncate text-[9px] italic text-text-muted/70 leading-none">
+                {model.name}
+              </span>
+            )}
             <ModelTierBadge model={model} providerId={fullModel?.split("/")?.[0] || ""} isFree={isFree} />
             <CapacityBadges caps={caps} colorOverride="text-text-muted/70" size={12} />
           </span>

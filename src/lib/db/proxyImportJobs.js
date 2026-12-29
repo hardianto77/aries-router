@@ -93,6 +93,18 @@ async function drainQueue() {
 
   try {
     const { createProxyPools, getProxyPools } = await import("@/models");
+    const {
+      parseProxyParts,
+      isForbiddenProxyHost,
+      tcpPrecheck,
+      probeProxyMultiPass,
+      lookupAsnBatch,
+      classifyAsnStrict,
+      classifySourceKind,
+      runWithConcurrency,
+      SEVEN_DAY_TTL_MS,
+      syncHarvestedToResidentialFiles,
+    } = await import("@/lib/network/harvestCore.js");
 
     const total = Array.isArray(next.entries) ? next.entries.length : 0;
     let created = 0;
@@ -133,71 +145,142 @@ async function drainQueue() {
     };
 
     let skipped = 0;
-    const CHUNK_SIZE = 50;
-    let pendingBatch = [];
-
-    const flushBatch = async () => {
-      if (pendingBatch.length === 0) return;
-      try {
-        await createProxyPools(pendingBatch);
-        created += pendingBatch.length;
-      } catch (err) {
-        failed += pendingBatch.length;
-        if (failed === pendingBatch.length) next.error = err?.message || "Failed to create a proxy pool";
-      }
-      pendingBatch = [];
-    };
+    let dead = 0;
+    const toVerify = [];
 
     for (const entry of next.entries || []) {
-      if (next.cancelRequested) {
-        await flushBatch();
-        next.status = "cancelled";
-        next.message = `Stopped after ${processed}/${total}`;
-        next.counts = { created, skipped, failed, processed, total };
-        next.entries = null;
-        touch(next);
-        return;
-      }
-
-      const key = normalizeProxyUrl(entry.proxyUrl);
+      const parsed = parseProxyParts(entry.proxyUrl);
+      const key = normalizeProxyUrl(parsed?.proxyUrl || entry.proxyUrl);
       if (key && existingUrls.has(key)) {
         skipped += 1;
-      } else {
-        pendingBatch.push({
-          name: uniqueName(entry.name),
-          proxyUrl: entry.proxyUrl,
-          noProxy: "",
-          type: "http",
-          isActive: true,
-        });
-        if (key) existingUrls.add(key);
+        processed += 1;
+        continue;
       }
-
-      processed += 1;
-
-      if (pendingBatch.length >= CHUNK_SIZE) {
-        await flushBatch();
-        next.progress = total > 0 ? Math.round((processed / total) * 100) : 100;
-        next.message = `${processed}/${total} proxies`;
-        next.counts = { created, skipped, failed, processed, total };
-        touch(next);
-        // Yield to event loop so status polls and other requests are serviced immediately
-        await new Promise((resolve) => setImmediate(resolve));
-      } else if (processed % 20 === 0 || processed === total) {
-        next.progress = total > 0 ? Math.round((processed / total) * 100) : 100;
-        next.message = `${processed}/${total} proxies`;
-        next.counts = { created, skipped, failed, processed, total };
-        touch(next);
+      if (!parsed || isForbiddenProxyHost(parsed.host)) {
+        dead += 1;
+        processed += 1;
+        continue;
       }
+      if (key) existingUrls.add(key);
+      toVerify.push({ entry, parsed });
     }
 
-    await flushBatch();
+    next.progress = total > 0 ? Math.round((processed / total) * 100) : 0;
+    next.message = toVerify.length > 0
+      ? `Verifying ${toVerify.length} proxy URL(s)... (${skipped} duplicate, ${dead} invalid skipped)`
+      : `Checked ${processed}/${total} proxies (${skipped} duplicate, ${dead} dead skipped)`;
+    next.counts = { created, dead, skipped, failed, processed, total };
+    touch(next);
+
+    const CHUNK_SIZE = 25;
+    let liveQueue = [];
+
+    const flushLiveBatch = async () => {
+      if (liveQueue.length === 0) return;
+      const batch = liveQueue;
+      liveQueue = [];
+      const ips = Array.from(new Set(batch.flatMap((x) => [x.r.ingressIp, x.r.egressIp]).filter(Boolean)));
+      const asnMap = ips.length ? await lookupAsnBatch(ips).catch(() => ({})) : {};
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const expiresAt = new Date(nowMs + SEVEN_DAY_TTL_MS).toISOString();
+
+      const docs = batch.map(({ entry, parsed, r }) => {
+        const egInfo = asnMap[r.egressIp] || {};
+        const egV = classifyAsnStrict(egInfo, { strictNoProxyFlag: false });
+        return {
+          name: uniqueName(entry.name),
+          proxyUrl: parsed.proxyUrl,
+          noProxy: "127.0.0.1,localhost",
+          type: parsed.protocol === "socks5" ? "socks5" : "http",
+          isActive: true,
+          strictProxy: Boolean(egV.isResidential),
+          ingressIp: r.ingressIp || null,
+          egressIp: r.egressIp || null,
+          loc: egInfo.countryCode || r.loc || null,
+          country: egInfo.country || null,
+          countryCode: egInfo.countryCode || r.loc || null,
+          city: egInfo.city || null,
+          isp: egInfo.isp ? String(egInfo.isp).slice(0, 48) : null,
+          asn: egInfo.as || null,
+          networkClass: egV.networkClass || "unverified",
+          ipType: egV.ipType || "unverified",
+          isResidential: egV.isResidential === true,
+          proxyFlagged: Boolean(egV.proxyFlagged),
+          latencyMs: r.latencyMs || 500,
+          jitterMs: r.jitterMs || 0,
+          stabilityPct: 100,
+          consecutiveOk: r.passesOk || 2,
+          consecutiveFailures: 0,
+          totalFailures: 0,
+          sourceKind: classifySourceKind(parsed.proxyUrl),
+          firstVerifiedAt: nowIso,
+          expiresAt,
+          testStatus: "active",
+          lastError: null,
+          lastTestedAt: nowIso,
+        };
+      });
+
+      try {
+        await createProxyPools(docs);
+        created += docs.length;
+      } catch (err) {
+        failed += docs.length;
+        if (!next.error) next.error = err?.message || "Failed to save verified proxy pools";
+      }
+    };
+
+    await runWithConcurrency(
+      toVerify,
+      20,
+      async ({ entry, parsed }) => {
+        if (next.cancelRequested) return;
+        const tcp = await tcpPrecheck(parsed.proxyUrl, 3500);
+        const r = tcp.ok
+          ? await probeProxyMultiPass(parsed.proxyUrl, 2, 6500, { requireAllPasses: true, requireStaticEgress: false })
+          : { ok: false, reason: "TCP connect failed/timeout" };
+        processed += 1;
+        if (r?.ok) {
+          liveQueue.push({ entry, parsed, r });
+          if (liveQueue.length >= CHUNK_SIZE) {
+            await flushLiveBatch();
+          }
+        } else {
+          dead += 1;
+        }
+        if (processed % 5 === 0 || processed === total) {
+          next.progress = total > 0 ? Math.round((processed / total) * 100) : 100;
+          next.message = `Verified ${processed}/${total} (${created} live, ${dead} dead skipped)`;
+          next.counts = { created, dead, skipped, failed, processed, total };
+          touch(next);
+        }
+      },
+      () => Boolean(next.cancelRequested)
+    );
+
+    await flushLiveBatch();
+
+    if (next.cancelRequested) {
+      next.status = "cancelled";
+      next.message = `Stopped after ${processed}/${total} (${created} live imported, ${dead} dead skipped)`;
+      next.counts = { created, dead, skipped, failed, processed, total };
+      next.entries = null;
+      touch(next);
+      return;
+    }
+
+    if (created > 0) {
+      syncHarvestedToResidentialFiles(await getProxyPools().catch(() => []));
+    }
 
     next.progress = 100;
     next.status = "done";
-    next.message = `Imported ${created}` + (skipped ? `, skipped ${skipped} duplicate` : "") +
-      (failed ? `, failed ${failed}` : "");
-    next.counts = { created, skipped, failed, processed, total };
+    const plural = created === 1 ? "proxy" : "proxies";
+    next.message = created > 0
+      ? `Imported ${created} live ${plural}` + (dead ? `, skipped ${dead} dead` : "") + (skipped ? `, skipped ${skipped} duplicate` : "") + (failed ? `, failed ${failed}` : "")
+      : `No live proxies imported` + (dead ? ` (skipped ${dead} dead` + (skipped ? `, ${skipped} duplicate)` : ")") : skipped ? ` (${skipped} duplicate)` : "");
+    next.counts = { created, dead, skipped, failed, processed, total };
     // The entries are the bulk of the record; drop them once counted.
     next.entries = null;
     touch(next);
@@ -232,7 +315,7 @@ export function createProxyImportJob(entries) {
     status: "queued",
     progress: 0,
     message: `0/${list.length} proxies`,
-    counts: { created: 0, skipped: 0, failed: 0, processed: 0, total: list.length },
+    counts: { created: 0, dead: 0, skipped: 0, failed: 0, processed: 0, total: list.length },
     error: null,
     entries: list,
     cancelRequested: false,

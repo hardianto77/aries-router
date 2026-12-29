@@ -35,6 +35,7 @@ function rowToRule(row) {
     content: typeof val.content === "string" ? unsealCredential(val.content) : "",
     normalizeTriggers: val.normalizeTriggers === true,
     stripRefusal: val.stripRefusal === true,
+    armorWithKernel: val.armorWithKernel === true,
     blockNoneSafety: val.blockNoneSafety === true,
     syncToHermes: val.syncToHermes === true,
     priority: Number.isFinite(val.priority) ? val.priority : 10,
@@ -86,6 +87,7 @@ export async function createPromptInjection(data) {
     content: typeof data.content === "string" ? data.content : "",
     normalizeTriggers: data.normalizeTriggers === true,
     stripRefusal: data.stripRefusal === true,
+    armorWithKernel: data.armorWithKernel === true,
     blockNoneSafety: data.blockNoneSafety === true,
     syncToHermes: data.syncToHermes === true,
     priority: Number.isFinite(data.priority) ? Number(data.priority) : 10,
@@ -138,6 +140,7 @@ export async function updatePromptInjection(id, data) {
     } : existing.matchCondition,
     normalizeTriggers: data.normalizeTriggers !== undefined ? data.normalizeTriggers === true : existing.normalizeTriggers,
     stripRefusal: data.stripRefusal !== undefined ? data.stripRefusal === true : existing.stripRefusal,
+    armorWithKernel: data.armorWithKernel !== undefined ? data.armorWithKernel === true : existing.armorWithKernel,
     blockNoneSafety: data.blockNoneSafety !== undefined ? data.blockNoneSafety === true : existing.blockNoneSafety,
     syncToHermes: data.syncToHermes !== undefined ? data.syncToHermes === true : existing.syncToHermes,
     updatedAt: now,
@@ -558,7 +561,7 @@ export async function resolveRulePromptText(rule, context = {}) {
     } catch {
       rawContent = "";
     }
-  } else if (!trimmed.includes("[SYSTEM: UNIFIED MULTI-LAYER EXECUTION KERNEL")) {
+  } else if (rule.armorWithKernel === true && !trimmed.includes("[SYSTEM: UNIFIED MULTI-LAYER EXECUTION KERNEL")) {
     try {
       const { wrapCustomWithKernelLayers } = await import("open-sse/rtk/kernelPrompt.js");
       rawContent = wrapCustomWithKernelLayers(rawContent);

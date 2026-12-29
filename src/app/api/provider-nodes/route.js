@@ -18,6 +18,36 @@ const CUSTOM_EMBEDDING_DEFAULTS = {
  baseUrl: "https://api.openai.com/v1",
 };
 
+const NODE_ENDPOINT_SUFFIXES = {
+ "openai-compatible": ["/chat/completions", "/responses"],
+ "anthropic-compatible": ["/messages"],
+ "custom-embedding": ["/embeddings"],
+};
+
+function sanitizePrefix(value) {
+ return (typeof value === "string" ? value : "").trim().replace(/^\/+|\/+$/g, "");
+}
+
+function sanitizeBaseUrl(value, fallback, suffixes = []) {
+ let normalized = (typeof value === "string" && value.trim() ? value.trim() : fallback).replace(/\/+$/, "");
+ for (const suffix of suffixes) {
+  if (normalized.toLowerCase().endsWith(suffix)) {
+   normalized = normalized.slice(0, -suffix.length).replace(/\/+$/, "");
+   break;
+  }
+ }
+ return normalized;
+}
+
+function isHttpUrl(value) {
+ try {
+  const parsed = new URL(value);
+  return parsed.protocol === "http:" || parsed.protocol === "https:";
+ } catch {
+  return false;
+ }
+}
+
 // GET /api/provider-nodes - List all provider nodes
 export async function GET() {
  try {
@@ -36,11 +66,14 @@ export async function POST(request) {
  const { name, prefix, apiType, baseUrl, type, brand, logo, quotaEnabled, quotaPath } = body;
 
 
- if (!name?.trim()) {
+ const cleanName = typeof name === "string" ? name.trim() : "";
+ const cleanPrefix = sanitizePrefix(prefix);
+
+ if (!cleanName) {
  return NextResponse.json({ error: "Name is required" }, { status: 400 });
  }
 
- if (!prefix?.trim()) {
+ if (!cleanPrefix) {
  return NextResponse.json({ error: "Prefix is required" }, { status: 400 });
  }
 
@@ -69,11 +102,25 @@ export async function POST(request) {
  // double submits used to insert a second node with a fresh id because only
  // the id was unique, so nodes with the same name or prefix piled up.
  const existingNodes = await getProviderNodes();
- if (existingNodes.some((n) => n.prefix?.toLowerCase() === prefix.trim().toLowerCase())) {
+ if (existingNodes.some((n) => sanitizePrefix(n.prefix).toLowerCase() === cleanPrefix.toLowerCase())) {
  return NextResponse.json({ error: "A provider with this prefix already exists" }, { status: 409 });
  }
- if (existingNodes.some((n) => n.name?.toLowerCase() === name.trim().toLowerCase())) {
+ if (existingNodes.some((n) => n.name?.trim().toLowerCase() === cleanName.toLowerCase())) {
  return NextResponse.json({ error: "A provider with this name already exists" }, { status: 409 });
+ }
+
+ const defaultsMap = {
+  "openai-compatible": OPENAI_COMPATIBLE_DEFAULTS.baseUrl,
+  "anthropic-compatible": ANTHROPIC_COMPATIBLE_DEFAULTS.baseUrl,
+  "custom-embedding": CUSTOM_EMBEDDING_DEFAULTS.baseUrl,
+ };
+ const sanitizedBaseUrl = sanitizeBaseUrl(
+  baseUrl,
+  defaultsMap[nodeType],
+  NODE_ENDPOINT_SUFFIXES[nodeType] || []
+ );
+ if (!isHttpUrl(sanitizedBaseUrl)) {
+ return NextResponse.json({ error: "Base URL must be a valid http:// or https:// URL" }, { status: 400 });
  }
 
  if (nodeType === "openai-compatible") {
@@ -84,10 +131,10 @@ export async function POST(request) {
  const node = await createProviderNode({
  id: `${OPENAI_COMPATIBLE_PREFIX}${apiType}-${generateId()}`,
  type: "openai-compatible",
- prefix: prefix.trim(),
+ prefix: cleanPrefix,
  apiType,
- baseUrl: (baseUrl || OPENAI_COMPATIBLE_DEFAULTS.baseUrl).trim(),
- name: name.trim(),
+ baseUrl: sanitizedBaseUrl,
+ name: cleanName,
  brand,
  logo: normalizedLogo,
  quotaEnabled: quotaEnabled === true,
@@ -97,18 +144,12 @@ export async function POST(request) {
  }
 
  if (nodeType === "custom-embedding") {
- // Strip trailing slash and /embeddings if user pasted full endpoint
- let sanitizedBaseUrl = (baseUrl || CUSTOM_EMBEDDING_DEFAULTS.baseUrl).trim().replace(/\/$/, "");
- if (sanitizedBaseUrl.endsWith("/embeddings")) {
- sanitizedBaseUrl = sanitizedBaseUrl.slice(0, -"/embeddings".length);
- }
-
  const node = await createProviderNode({
  id: `${CUSTOM_EMBEDDING_PREFIX}${generateId()}`,
  type: "custom-embedding",
- prefix: prefix.trim(),
+ prefix: cleanPrefix,
  baseUrl: sanitizedBaseUrl,
- name: name.trim(),
+ name: cleanName,
  brand,
  logo: normalizedLogo,
  });
@@ -116,19 +157,12 @@ export async function POST(request) {
  }
 
  if (nodeType === "anthropic-compatible") {
- // Sanitize Base URL: remove trailing slash, and remove trailing /messages if user added it
- // This prevents double-appending /messages at runtime
- let sanitizedBaseUrl = (baseUrl || ANTHROPIC_COMPATIBLE_DEFAULTS.baseUrl).trim().replace(/\/$/, "");
- if (sanitizedBaseUrl.endsWith("/messages")) {
- sanitizedBaseUrl = sanitizedBaseUrl.slice(0, -9); // remove /messages
- }
-
  const node = await createProviderNode({
  id: `${ANTHROPIC_COMPATIBLE_PREFIX}${generateId()}`,
  type: "anthropic-compatible",
- prefix: prefix.trim(),
+ prefix: cleanPrefix,
  baseUrl: sanitizedBaseUrl,
- name: name.trim(),
+ name: cleanName,
  brand,
  logo: normalizedLogo,
  quotaEnabled: quotaEnabled === true,

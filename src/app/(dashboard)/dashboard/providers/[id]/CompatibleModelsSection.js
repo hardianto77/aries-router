@@ -2,8 +2,7 @@
 
 import { useState } from "react";
 import PropTypes from "prop-types";
-import { Button, Input, Modal, ModelTierBadge } from "@/shared/components";
-import { useTaskStore } from "@/store/taskStore";
+import { Button, ModelTierBadge } from "@/shared/components";
 import { getProviderCustomModelRows } from "@/shared/utils/providerCustomModels";
 function CompatibleModelRow({ modelId, fullModel, copied, onCopy, onDeleteAlias, onTest, testStatus, isTesting }) {
   const borderColor = testStatus === "ok"
@@ -19,9 +18,9 @@ function CompatibleModelRow({ modelId, fullModel, copied, onCopy, onDeleteAlias,
     : undefined;
 
   return (
-    <div className={`flex items-center gap-3 p-3 rounded-lg border ${borderColor} hover:bg-sidebar/50`}>
+    <div className={`flex h-full w-full min-w-0 items-center gap-3 p-3 rounded-lg border ${borderColor} hover:bg-sidebar/50`}>
       <span
-        className="material-symbols-outlined text-base text-text-muted"
+        className="material-symbols-outlined shrink-0 text-base text-text-muted"
         style={iconColor ? { color: iconColor } : undefined}
       >
         {testStatus === "ok" ? "check_circle" : testStatus === "error" ? "cancel" : "smart_toy"}
@@ -31,8 +30,8 @@ function CompatibleModelRow({ modelId, fullModel, copied, onCopy, onDeleteAlias,
           <p className="text-sm font-medium truncate">{modelId}</p>
           <ModelTierBadge model={modelId} />
         </div>
-        <div className="flex items-center gap-1 mt-1">
-          <code className="text-xs text-text-muted font-mono bg-sidebar px-1.5 py-0.5 rounded">{fullModel}</code>
+        <div className="flex items-center gap-1 mt-1 min-w-0">
+          <code className="text-xs text-text-muted font-mono bg-sidebar px-1.5 py-0.5 rounded truncate max-w-full">{fullModel}</code>
           <button
             onClick={() => onCopy(fullModel, `model-${modelId}`)}
             title={copied === `model-${modelId}` ? "Copied" : "Copy"}
@@ -71,14 +70,33 @@ function CompatibleModelRow({ modelId, fullModel, copied, onCopy, onDeleteAlias,
   );
 }
 
-export default function CompatibleModelsSection({ providerStorageAlias, providerDisplayAlias, modelAliases, customModels, copied, onCopy, onDeleteAlias, onAddCustomModel, onDeleteCustomModel, connections, isAnthropic }) {
+export default function CompatibleModelsSection({
+  providerStorageAlias,
+  providerDisplayAlias,
+  modelAliases,
+  customModels,
+  copied,
+  onCopy,
+  onDeleteAlias,
+  onAddCustomModel,
+  onDeleteCustomModel,
+  connections,
+  isAnthropic,
+  modelTestResults: externalTestResults,
+  testingModelIds: externalTestingModelIds,
+  onTestModel: externalOnTestModel,
+}) {
   const [newModel, setNewModel] = useState("");
   const [adding, setAdding] = useState(false);
-  const [importing, setImporting] = useState(false);
   const [testingModelId, setTestingModelId] = useState(null);
-  const [modelTestResults, setModelTestResults] = useState({});
+  const [localTestResults, setLocalTestResults] = useState({});
+
+  const effectiveTestResults = externalTestResults || localTestResults;
 
   const handleTestModel = async (modelId) => {
+    if (externalOnTestModel) {
+      return externalOnTestModel(modelId);
+    }
     if (testingModelId) return;
     setTestingModelId(modelId);
     try {
@@ -88,9 +106,9 @@ export default function CompatibleModelsSection({ providerStorageAlias, provider
         body: JSON.stringify({ model: `${providerStorageAlias}/${modelId}` }),
       });
       const data = await res.json();
-      setModelTestResults((prev) => ({ ...prev, [modelId]: data.ok ? "ok" : "error" }));
+      setLocalTestResults((prev) => ({ ...prev, [modelId]: data.ok ? "ok" : "error" }));
     } catch {
-      setModelTestResults((prev) => ({ ...prev, [modelId]: "error" }));
+      setLocalTestResults((prev) => ({ ...prev, [modelId]: "error" }));
     } finally {
       setTestingModelId(null);
     }
@@ -122,101 +140,16 @@ export default function CompatibleModelsSection({ providerStorageAlias, provider
     }
   };
 
-  // Client-side cap for the list-fetch step: the route bounds each upstream
-  // read, but without this the browser still waits on the route itself with no
-  // ceiling when the provider stalls.
-  // Client-side cap for the list-fetch step: the route bounds each upstream
-  // read, but without this the browser still waits on the route itself with no
-  // ceiling when the provider stalls.
-  const LIST_TIMEOUT_MS = 20000;
-  const handleImport = async () => {
-    if (importing) return;
-    const activeConnection = connections.find((conn) => conn.isActive !== false);
-    if (!activeConnection) return;
-
-    setImporting(true);
-    // The bell owns long-task visibility in this app, so a local boolean is
-    // not enough: register the run in the store and the panel shows it, with
-    // its own Completed row and running dot, like every other long task.
-    const taskId = `models-import-${activeConnection.id}`;
-    useTaskStore.getState().start({
-      id: taskId,
-      title: "Importing models",
-      message: "Fetching model list",
-      progress: 0,
-      href: typeof window !== "undefined" ? window.location.pathname : null,
-    });
-    try {
-      const controller = new AbortController();
-      const listTimer = setTimeout(() => controller.abort(), LIST_TIMEOUT_MS);
-      let res;
-      try {
-        res = await fetch(`/api/providers/${activeConnection.id}/models`, {
-          signal: controller.signal,
-        });
-      } catch (listError) {
-        if (listError?.name === "AbortError") {
-          alert("Fetching the model list timed out after 20 seconds.");
-          return;
-        }
-        throw listError;
-      } finally {
-        clearTimeout(listTimer);
-      }
-      const data = await res.json();
-      if (!res.ok) {
-        alert(data.error || "Failed to import models");
-        return;
-      }
-      const models = data.models || [];
-      if (models.length === 0) {
-        alert("No models returned from /models.");
-        return;
-      }
-      useTaskStore.getState().update(taskId, {
-        message: `0/${models.length} models`,
-        progress: 0,
-      });
-      let importedCount = 0;
-      for (let index = 0; index < models.length; index += 1) {
-        const model = models[index];
-        const modelId = model.id || model.name || model.model;
-        if (!modelId) {
-          continue;
-        }
-        if (allModels.some((entry) => entry.id === modelId)) {
-          continue;
-        }
-        await onAddCustomModel(modelId);
-        importedCount += 1;
-        useTaskStore.getState().update(taskId, {
-          message: `${index + 1}/${models.length} models`,
-          progress: Math.round(((index + 1) / models.length) * 100),
-        });
-      }
-      useTaskStore.getState().update(taskId, {
-        message: importedCount > 0 ? `Imported ${importedCount} models` : "No new models added",
-        progress: 100,
-        state: "done",
-      });
-    } catch (error) {
-      console.log("Error importing models:", error);
-    } finally {
-      useTaskStore.getState().finish(taskId);
-      setImporting(false);
-    }
-  };
-
-  const canImport = connections.some((conn) => conn.isActive !== false);
+  const hasActiveConnection = connections.some((conn) => conn.isActive !== false);
 
   return (
     <div className="flex flex-col gap-4">
       <p className="text-sm text-text-muted">
-        Add {isAnthropic ? "Anthropic" : "OpenAI"}-compatible models manually or import them from the /models endpoint.
+        Add {isAnthropic ? "Anthropic" : "OpenAI"}-compatible models manually, or click <span className="font-medium text-text-main">Import Upstream Models</span> above to sync models from the active <code className="text-xs bg-sidebar px-1 py-0.5 rounded">/models</code> endpoint.
       </p>
 
-      <div className="flex items-end gap-2 flex-wrap">
-        <div className="flex-1 min-w-[240px]">
+      <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
+        <div className="flex-1 min-w-0">
           <label htmlFor="new-compatible-model-input" className="text-xs text-text-muted mb-1 block">Model ID</label>
           <input
             id="new-compatible-model-input"
@@ -228,19 +161,19 @@ export default function CompatibleModelsSection({ providerStorageAlias, provider
             className="w-full px-3 py-2 text-sm border border-border rounded-lg bg-background focus:outline-none focus:border-primary"
           />
         </div>
-        <Button size="sm" icon="add" onClick={handleAdd} disabled={!newModel.trim() || adding}>
+        <Button size="sm" icon="add" onClick={handleAdd} disabled={!newModel.trim() || adding} className="w-full sm:w-auto">
           {adding ? "Adding..." : "Add"}
         </Button>
       </div>
 
-      {!canImport && (
+      {!hasActiveConnection && (
         <p className="text-xs text-text-muted">
-          Add a connection to enable importing models.
+          Add an active key or connection to enable Import Upstream Models.
         </p>
       )}
 
       {allModels.length > 0 && (
-        <div className="flex flex-col gap-3">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
           {allModels.map(({ id, alias, source }) => (
             <CompatibleModelRow
               key={`${source}-${providerStorageAlias}/${id}`}
@@ -250,8 +183,8 @@ export default function CompatibleModelsSection({ providerStorageAlias, provider
               onCopy={onCopy}
               onDeleteAlias={() => source === "custom" ? onDeleteCustomModel(id) : onDeleteAlias(alias)}
               onTest={connections.length > 0 ? () => handleTestModel(id) : undefined}
-              testStatus={modelTestResults[id]}
-              isTesting={testingModelId === id}
+              testStatus={effectiveTestResults[id]}
+              isTesting={externalTestingModelIds ? externalTestingModelIds.has(id) : testingModelId === id}
             />
           ))}
         </div>
@@ -278,4 +211,7 @@ CompatibleModelsSection.propTypes = {
     isActive: PropTypes.bool,
   })).isRequired,
   isAnthropic: PropTypes.bool,
+  modelTestResults: PropTypes.object,
+  testingModelIds: PropTypes.object,
+  onTestModel: PropTypes.func,
 };

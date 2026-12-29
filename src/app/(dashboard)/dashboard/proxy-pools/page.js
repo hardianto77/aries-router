@@ -194,7 +194,7 @@ export default function ProxyPoolsPage() {
         body: JSON.stringify({
           action: "start",
           target: Math.max(1, Math.min(Number(harvestTarget) || 10, 200)),
-          strictNoProxyFlag: true,
+          strictNoProxyFlag: false,
         }),
       });
       const data = await res.json().catch(() => ({}));

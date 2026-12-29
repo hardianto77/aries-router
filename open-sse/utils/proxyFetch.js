@@ -324,7 +324,15 @@ function normalizeProxyUrl(proxyUrl) {
   }
 }
 
+function isLoopbackHost(targetUrl) {
+  try {
+    const h = new URL(targetUrl).hostname.toLowerCase();
+    return h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "[::1]";
+  } catch { return false; }
+}
+
 function resolveConnectionProxyUrl(targetUrl, proxyOptions) {
+  if (isLoopbackHost(targetUrl)) return null;
   const enabled = proxyOptions?.enabled === true || proxyOptions?.connectionProxyEnabled === true;
   if (!enabled) return null;
 
@@ -496,7 +504,7 @@ async function replayFreeTierRejectionDirect(url, options, proxied, proxyOptions
   if (poolId) {
     try {
       const { quarantineProxy } = await import("@/lib/network/connectionProxy.js");
-      quarantineProxy(poolId, 30 * 60 * 1000);
+      quarantineProxy(poolId, 10 * 60 * 1000, targetHost(url));
     } catch {}
   }
 
@@ -517,6 +525,18 @@ async function replayFreeTierRejectionDirect(url, options, proxied, proxyOptions
   }
 }
 
+
+let _lastWarpHealTrigger = 0;
+function triggerWarpHeal() {
+  const now = Date.now();
+  if (now - _lastWarpHealTrigger < 60000) return;
+  _lastWarpHealTrigger = now;
+  import("node:child_process")
+    .then(({ execFile }) => {
+      execFile("/bin/bash", ["/home/ubuntu/warp_rotate.sh"], { timeout: 30000 }, () => {});
+    })
+    .catch(() => {});
+}
 
 let _lastAutoHealTrigger = 0;
 function triggerDeadProxyAutoHeal(badProxyUrl, reason) {
@@ -601,22 +621,28 @@ export async function proxyAwareFetch(url, options = {}, proxyOptions = null) {
     const poolId = proxyOptions?.connectionProxyPoolId || proxyOptions?.proxyPoolId;
     const quarantineKey = poolId || proxyUrl;
     const isOpencode = targetUrl.includes("opencode.ai");
+    const isWarpLocal = proxyUrl.includes("127.0.0.1:40000") || poolId === "warp-local-40000";
+    const isResiGw = proxyUrl.includes("127.0.0.1:20188");
+    const hostScope = targetHost(url);
     try {
       const dispatcher = await getDispatcher(proxyUrl);
       const res = await originalFetch(url, { ...options, dispatcher });
-      if (res.status === 402 || res.status === 407) {
-        triggerDeadProxyAutoHeal(proxyUrl, `HTTP ${res.status}`);
-        try {
-          const { quarantineProxy } = await import("@/lib/network/connectionProxy.js");
-          quarantineProxy(quarantineKey, 15 * 60 * 1000);
-        } catch {}
-        throw new Error(`HTTP ${res.status} Proxy rejected/auth required`);
+      // Only HTTP 407 indicates proxy authentication rejection; HTTP 402 is an upstream API quota error (e.g. insufficient_quota).
+      if (res.status === 407) {
+        if (!isWarpLocal && !isResiGw) {
+          triggerDeadProxyAutoHeal(proxyUrl, `HTTP ${res.status}`);
+          try {
+            const { quarantineProxy } = await import("@/lib/network/connectionProxy.js");
+            quarantineProxy(quarantineKey, 15 * 60 * 1000);
+          } catch {}
+        }
+        throw new Error(`HTTP ${res.status} Proxy authentication required`);
       }
-      if (res.status === 524 || res.status === 502 || res.status === 504) {
+      if (!isWarpLocal && !isResiGw && (res.status === 524 || res.status === 502 || res.status === 504)) {
         triggerDeadProxyAutoHeal(proxyUrl, `HTTP ${res.status}`);
         try {
           const { quarantineProxy } = await import("@/lib/network/connectionProxy.js");
-          quarantineProxy(quarantineKey, 15 * 60 * 1000);
+          quarantineProxy(quarantineKey, 3 * 60 * 1000, hostScope);
         } catch {}
         if (proxyOptions?.strictProxy === true || poolId || isOpencode) {
           throw new Error(`[ProxyFetch] Proxy returned HTTP ${res.status} timeout/bad gateway`);
@@ -624,18 +650,34 @@ export async function proxyAwareFetch(url, options = {}, proxyOptions = null) {
       }
       return await replayFreeTierRejectionDirect(url, options, res, proxyOptions);
     } catch (proxyError) {
-      if (quarantineKey) {
+      if (options?.signal?.aborted) {
+        throw proxyError;
+      }
+      const normKey = normalizeProxyUrl(proxyUrl);
+      if (normKey && proxyDispatchers.has(normKey)) {
+        try { proxyDispatchers.get(normKey)?.close?.(); } catch {}
+        proxyDispatchers.delete(normKey);
+      }
+      if (quarantineKey && !isWarpLocal && !isResiGw) {
         try {
           const { quarantineProxy } = await import("@/lib/network/connectionProxy.js");
-          quarantineProxy(quarantineKey, 15 * 60 * 1000);
+          const ttl = /407|auth/i.test(String(proxyError?.message || "")) ? 15 * 60 * 1000 : 3 * 60 * 1000;
+          quarantineProxy(quarantineKey, ttl, hostScope);
         } catch {}
       }
-      triggerDeadProxyAutoHeal(proxyUrl, proxyError.message);
+      if (!isWarpLocal && !isResiGw) {
+        triggerDeadProxyAutoHeal(proxyUrl, proxyError.message);
+      }
+      if (isWarpLocal) {
+        triggerWarpHeal();
+        if (proxyOptions?.strictProxy !== true) {
+          console.warn(`[ProxyFetch] Local WARP proxy failed (${proxyError.message}), falling back to direct egress`);
+          return originalFetch(url, options);
+        }
+      }
       if (proxyOptions?.strictProxy === true) {
         throw new Error(`[ProxyFetch] Proxy required but failed: ${proxyError.message}`);
       }
-      // DEAD-PROXY AUTO-INJECT: dead egress -> verified Fresh Residential IP (NO Datacenter, NO WARP)
-      // Cross-failover between hydrated globalResidentialPool.hedgeFetch and Pure-Residential Gateway (:20188).
       const RESI_GATEWAY = process.env.RESI_GATEWAY_URL || "http://127.0.0.1:20188";
       const isGwPrimary = proxyUrl.includes("127.0.0.1:20188");
       try {
@@ -652,16 +694,22 @@ export async function proxyAwareFetch(url, options = {}, proxyOptions = null) {
             const { ProxyAgent } = await import("undici");
             globalThis.__resiAgent = new ProxyAgent({
               uri: RESI_GATEWAY,
-              connect: { timeout: 3000 },
+              connect: { timeout: 3500 },
               headersTimeout: 45000,
               bodyTimeout: 60000,
+              pipelining: 1,
             });
           }
           const res = await originalFetch(url, { ...options, dispatcher: globalThis.__resiAgent });
           return res;
         }
       } catch (resiError) {
+        try { globalThis.__resiAgent?.close?.(); } catch {}
+        globalThis.__resiAgent = null;
         console.warn(`[ProxyFetch] Fresh residential inject failed: ${resiError.message}`);
+      }
+      if (isOpencode || poolId || isGwPrimary) {
+        throw new Error(`[ProxyFetch] Proxy and residential failover failed: ${proxyError.message}`);
       }
       return originalFetch(url, options);
     }

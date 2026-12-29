@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, useMemo, useCallback } from "react";
 import PropTypes from "prop-types";
 import {
   Card,
@@ -167,7 +167,7 @@ export default function ProvidersPage() {
     const fetchData = async () => {
       try {
         const [connectionsRes, nodesRes, settingsRes] = await Promise.all([
-          fetch("/api/providers"),
+          fetch("/api/providers?summary=1"),
           fetch("/api/provider-nodes"),
           fetch("/api/settings"),
         ]);
@@ -216,11 +216,44 @@ export default function ProvidersPage() {
     }
   };
 
-  const getProviderStats = (providerId, authType) => {
+  const connectionsByProvider = useMemo(() => {
+    const map = new Map();
+    for (const c of connections) {
+      if (!c?.provider) continue;
+      let list = map.get(c.provider);
+      if (!list) {
+        list = [];
+        map.set(c.provider, list);
+      }
+      list.push(c);
+    }
+    return map;
+  }, [connections]);
+
+  const providerStatsCache = useMemo(() => {
+    const cache = new Map();
+    const nowMs = Date.now();
+    for (const [provId, list] of connectionsByProvider.entries()) {
+      for (const c of list) {
+        const key = `${provId}::${c.authType || ""}`;
+        let bucket = cache.get(key);
+        if (!bucket) {
+          bucket = [];
+          cache.set(key, bucket);
+        }
+        bucket.push(c);
+      }
+    }
+    return { cache, nowMs };
+  }, [connectionsByProvider]);
+
+  const getProviderStats = useCallback((providerId, authType) => {
     const authTypes = Array.isArray(authType) ? authType : [authType];
-    const providerConnections = connections.filter(
-      (c) => c.provider === providerId && authTypes.includes(c.authType),
-    );
+    const providerConnections = [];
+    for (const at of authTypes) {
+      const bucket = providerStatsCache.cache.get(`${providerId}::${at}`);
+      if (bucket) providerConnections.push(...bucket);
+    }
 
     const getEffectiveStatus = (conn) => {
       const isCooldown = Object.entries(conn).some(
@@ -258,7 +291,7 @@ export default function ProvidersPage() {
       : null;
 
     return { connected, error, total, errorCode, errorTime, allDisabled };
-  };
+  }, [providerStatsCache]);
 
   const matchStatus = (stats, isNoAuth) =>
     matchesStatusFilter(statusFilter, stats, isNoAuth);
@@ -461,30 +494,65 @@ export default function ProvidersPage() {
     setPvGlobalSyncing(mode);
     try {
       if (mode === "warp") {
-        const r = await fetch("/api/proxy-pools/warp-rotate", { method: "POST" });
-        const d = await r.json();
-        if (d.success) {
-          setPvSyncInfo({ mode: "warp", warpOk: Boolean(d.ip) });
-          notify.success(`WARP fresh IP: ${d.ip || "rotating"}`);
-        } else notify.error(d.error || "WARP rotate failed");
-      } else {
-        const r = await fetch("/api/residential-fresh", {
+        const r = await fetch("/api/proxy-pools/warp-rotate", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ action: "refresh" }),
+          body: JSON.stringify({ bindToProviders: true }),
         });
         const d = await r.json();
-        if (d.success) {
+        if (r.ok && d.success) {
+          setPvSyncInfo({
+            mode: "warp",
+            warpOk: Boolean(d.ip),
+            warpIp: d.ip || null,
+            warpLoc: d.loc || null,
+            latencyMs: d.latencyMs || null,
+            providersCovered: d.providersCovered ?? 0,
+            updatedConnections: d.updatedConnections ?? 0,
+            providerStrategiesUpdated: d.providerStrategiesUpdated ?? 0,
+          });
+          try {
+            const cRes = await fetch("/api/providers?summary=1", { cache: "no-store" });
+            if (cRes.ok) {
+              const cData = await cRes.json();
+              setConnections(cData.connections || []);
+            }
+          } catch {}
+          window.dispatchEvent(new CustomEvent("aries:proxy-synced", { detail: { mode: "warp" } }));
+          notify.success(d.message || `Verified fresh live WARP (${d.ip || "active"}) and bound across ${d.providersCovered || 0} providers`);
+        } else {
+          notify.error(d.error || "Fresh WARP verification & binding failed");
+        }
+      } else {
+        const r = await fetch("/api/providers/sync-direct-proxy", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ harvestIfLow: true, minLive: 5 }),
+        });
+        const d = await r.json();
+        if (r.ok && d.success) {
           const s = d.stats || {};
           setPvSyncInfo({
             mode: "proxy",
-            poolAdded: s.verifiedResidential ?? 0,
-            resiAlive: s.perProviderUnique ?? 0,
-            resiTotal: s.activeProviders ?? 0,
-            rotatedProviders: s.healedDirectConnections ?? 0,
+            poolAdded: d.addedCount ?? 0,
+            resiAlive: s.perProviderUnique ?? (d.distributed?.distinctProxiesUsed ?? 0),
+            resiTotal: s.activeProviders ?? (d.distributed?.providersCovered ?? 0),
+            rotatedProviders: d.distributed?.updatedConnections ?? s.healedDirectConnections ?? 0,
+            warpBindings: d.distributed?.warpBindings ?? s.warpBindings ?? 0,
+            warpIp: d.distributed?.warpEgressIp ?? s.warpEgressIp ?? null,
           });
-          notify.success(d.message || "Pure-residential proxy sync OK");
-        } else notify.error(d.error || "Sync failed");
+          try {
+            const cRes = await fetch("/api/providers?summary=1", { cache: "no-store" });
+            if (cRes.ok) {
+              const cData = await cRes.json();
+              setConnections(cData.connections || []);
+            }
+          } catch {}
+          window.dispatchEvent(new CustomEvent("aries:proxy-synced", { detail: { mode: "proxy" } }));
+          notify.success(d.message || `Imported and bound ${d.distinctProxiesUsed || 0} live proxies across ${d.providersCovered || 0} providers`);
+        } else {
+          notify.error(d.error || "Proxy import and binding failed");
+        }
       }
     } catch (e) {
       notify.error(String(e).slice(0, 120));
@@ -505,9 +573,9 @@ export default function ProvidersPage() {
             onClick={() => handleGlobalDirectProxySync("proxy")}
             disabled={!!pvGlobalSyncing}
             className="w-full sm:w-auto h-9 justify-center bg-sky-500/10 text-sky-600 dark:text-sky-400 border-sky-500/30 hover:bg-sky-500/20"
-            title="Inject fresh residential proxies into the pool and rotate each provider assignment"
+            title="Verify live residential proxies (harvest more if low) and bind fairly across all external providers and strategies"
           >
-            {pvGlobalSyncing === "proxy" ? "Syncing Proxies..." : "Sync Residential Proxies"}
+            {pvGlobalSyncing === "proxy" ? "Importing Proxy..." : "Import Proxy"}
           </Button>
           <Button
             size="sm"
@@ -516,9 +584,9 @@ export default function ProvidersPage() {
             onClick={() => handleGlobalDirectProxySync("warp")}
             disabled={!!pvGlobalSyncing}
             className="w-full sm:w-auto h-9 justify-center bg-violet-500/10 text-violet-600 dark:text-violet-400 border-violet-500/30 hover:bg-violet-500/20"
-            title="Rotate the WARP egress IP (fresh Cloudflare WARP identity)"
+            title="Verify fresh live Cloudflare WARP egress and bind across all external providers and strategies"
           >
-            {pvGlobalSyncing === "warp" ? "Rotating WARP..." : "Refresh WARP IP"}
+            {pvGlobalSyncing === "warp" ? "Refreshing WARP..." : "Refresh WARP IP"}
           </Button>
         </div>
         <select
@@ -540,8 +608,8 @@ export default function ProvidersPage() {
           <span className="material-symbols-outlined text-[16px] text-emerald-500">check_circle</span>
           <span>
             {pvSyncInfo.mode === "warp"
-              ? <>WARP egress <b>{pvSyncInfo.warpOk ? "healthy" : "rotating"}</b> &middot; proxy pool untouched</>
-              : <>Pool <b>{pvSyncInfo.poolAdded}</b> egress &middot; Residential <b>{pvSyncInfo.resiAlive}/{pvSyncInfo.resiTotal}</b> &middot; <b>{pvSyncInfo.rotatedProviders}</b> accounts rotated</>}
+              ? <>Fresh Live WARP <b>{pvSyncInfo.warpIp || "verified"}</b>{pvSyncInfo.warpLoc ? ` (${pvSyncInfo.warpLoc})` : ""} &middot; Bound to <b>{pvSyncInfo.providersCovered}</b> providers (<b>{pvSyncInfo.updatedConnections}</b> connections)</>
+              : <>Live Residential Proxies <b>{pvSyncInfo.resiAlive}</b> &middot; Bound to <b>{pvSyncInfo.resiTotal}</b> providers (<b>{pvSyncInfo.rotatedProviders}</b> connections){pvSyncInfo.warpBindings > 0 ? <> &middot; <b>{pvSyncInfo.warpBindings}</b> WARP overflow</> : null}{pvSyncInfo.poolAdded > 0 ? <> &middot; <b>+{pvSyncInfo.poolAdded}</b> newly harvested</> : null}</>}
           </span>
         </div>
       )}

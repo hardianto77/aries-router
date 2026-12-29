@@ -1,7 +1,5 @@
 import { NextResponse } from "next/server";
 import { readFile, access, constants } from "fs/promises";
-
-export const dynamic = "force-dynamic";
 import { homedir } from "os";
 import { join } from "path";
 import { readDesktopPassToken } from "open-sse/shared/mimoAccount.js";
@@ -73,7 +71,7 @@ export async function GET() {
       });
     }
 
-    const raw = await readFile(authPath, "utf-8");
+    const raw = await readFile(/*turbopackIgnore: true*/ authPath, "utf-8");
     let auth;
     try {
       auth = JSON.parse(raw);
@@ -107,7 +105,7 @@ export async function GET() {
 
     // Account-session passToken from Desktop's cookie store. Persisting it per
     // connection is what lets multiple Xiaomi accounts rotate independently.
-    // (null while Desktop is running - its cookie DB is exclusively locked.)
+    // (null while Desktop is running — its cookie DB is exclusively locked.)
     let mimoPassToken = null;
     let mimoUserId = null;
     let mimoCUserId = null;

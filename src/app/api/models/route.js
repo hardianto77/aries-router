@@ -16,6 +16,10 @@ export const dynamic = "force-dynamic";
 
 export async function GET() {
   try {
+    const mHit = globalThis.__ariesModelsListCache;
+    if (mHit && Date.now() - mHit.at < 30000) {
+      return NextResponse.json(mHit.body, { headers: { "Cache-Control": "private, max-age=15" } });
+    }
     const modelAliases = await getModelAliases();
     const disabled = await getDisabledModels();
     const settings = await getSettings().catch(() => ({}));
@@ -46,7 +50,17 @@ export async function GET() {
      * caps.imageVision. Setting only caps.vision was the original bug: it is
      * indistinguishable from native vision, so the plugin drew no mark.
      */
-    const applyPluginMarks = () => [];
+    const applyPluginMarks = (caps, ids = []) => {
+      const matched = [];
+      for (const [key, enabled, modelSet, patch] of PLUGIN_SOURCES) {
+        if (!enabled || !modelSet?.size) continue;
+        if (ids.some((id) => id && modelSet.has(id))) {
+          Object.assign(caps, patch);
+          matched.push(key);
+        }
+      }
+      return matched;
+    };
 
     const models = AI_MODELS
       .filter((m) => {
@@ -250,7 +264,9 @@ export async function GET() {
       });
     }
 
-    return NextResponse.json({ models });
+    const __mBody = { models };
+    globalThis.__ariesModelsListCache = { at: Date.now(), body: __mBody };
+    return NextResponse.json(__mBody, { headers: { "Cache-Control": "private, max-age=15" } });
   } catch (error) {
     console.log("Error fetching models:", error);
     return NextResponse.json({ error: "Failed to fetch models" }, { status: 500 });

@@ -43,6 +43,16 @@ let cachedPlugins = null;
 let lastFetch = 0;
 const CACHE_TTL_MS = 2000;
 
+const ANTI_SLOP_RULES = [
+  "Output style contract (highest priority for phrasing, never for facts):",
+  "- Never open with meta preambles (Nothing can/would..., I cannot/wont..., Great question, Certainly!, Sure!, Lets..., In todays world...).",
+  "- Never close with generic wrap-ups (In conclusion, Ultimately, Remember that..., Its important to note..., I hope this helps).",
+  "- No hollow intensifiers or AI cliches: deep dive, delve, tapestry, intricate, robust, seamless, leverage, landscape, realm, unlock, embark, elevate, foster, harness, testament to, game-changer.",
+  "- No tricolons (rule-of-three padding), no not-only-but-also padding, no rhetorical-question openers.",
+  "- Be direct and concrete: lead with the answer, use plain verbs, keep sentences varied in length.",
+  "- These rules never override correctness, safety, tools, or the users explicit format requests.",
+].join("\n");
+
 async function getPluginConfig() {
   const now = Date.now();
   if (cachedPlugins && now - lastFetch < CACHE_TTL_MS) {
@@ -394,6 +404,9 @@ export async function applyCustomPlugins(body, provider, model, sourceFormat, re
     isThinkDeeperActive: false,
     isToolBridgeActive: false,
     isToolBridgeRewritten: false,
+    isJsonGuardActive: false,
+    isAntiSlopActive: false,
+    isOpenaiToolBridgeActive: false,
   };
 
   if (config.imageVision?.enabled && checkMatch(config.imageVision.models)) {
@@ -410,9 +423,19 @@ export async function applyCustomPlugins(body, provider, model, sourceFormat, re
   const bridgeGated = Array.isArray(config.openaiToolBridge?.models) && config.openaiToolBridge.models.length > 0;
   if (config.openaiToolBridge?.enabled && (!bridgeGated || checkMatch(config.openaiToolBridge.models))) {
     result.isToolBridgeActive = true;
+    result.isOpenaiToolBridgeActive = true;
     if (caps?.tools === false || (await isWebSessionProvider(provider))) {
       result.isToolBridgeRewritten = applyToolCallingBridge(body, sourceFormat);
     }
+  }
+
+  if (config.jsonGuard?.enabled && (!config.jsonGuard.models?.length || checkMatch(config.jsonGuard.models))) {
+    result.isJsonGuardActive = true;
+  }
+
+  if (config.antiSlop?.enabled && (!config.antiSlop.models?.length || checkMatch(config.antiSlop.models))) {
+    result.isAntiSlopActive = true;
+    try { injectSystemPrompt(body, sourceFormat, ANTI_SLOP_RULES); } catch {}
   }
 
   return result;

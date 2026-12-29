@@ -1,288 +1,252 @@
 "use client";
 
-import { useState } from "react";
+import { useState, useEffect, useRef, useCallback } from "react";
 import PropTypes from "prop-types";
-import { Modal, Button, Input } from "@/shared/components";
+import { Modal, Button } from "@/shared/components";
+import { useCopyToClipboard } from "@/shared/hooks/useCopyToClipboard";
 
 /**
- * ADCode Authentication Modal
- * Allows users to:
- * 1. Log in with existing email/password
- * 2. Register a new email/password account
- * 3. Import existing Firebase refresh token
+ * ADCode Authentication Modal (GitHub Device Flow only).
+ * Auto-starts GitHub Device Flow on open, matches OAuthModal.js 1:1 visually,
+ * opens GitHub verification URL automatically, and auto-closes on success.
  */
 export default function AdcodeAuthModal({ isOpen, providerInfo, onSuccess, onClose }) {
-  const [tab, setTab] = useState("login"); // "login" | "register" | "token"
-  const [email, setEmail] = useState("");
-  const [password, setPassword] = useState("");
-  const [token, setToken] = useState("");
-  const [loading, setLoading] = useState(false);
+  const [phase, setPhase] = useState("waiting"); // waiting | error
+  const [githubData, setGithubData] = useState(null); // { userCode, verificationUri, verificationUriComplete, intervalSec }
+  const [sessionState, setSessionState] = useState("");
   const [error, setError] = useState(null);
-  const [successInfo, setSuccessInfo] = useState(null);
+  const { copied, copy } = useCopyToClipboard();
 
-  const reset = () => {
-    setEmail("");
-    setPassword("");
-    setToken("");
+  const stateRef = useRef("");
+  const openedRef = useRef(false);
+  const onSuccessRef = useRef(onSuccess);
+  const onCloseRef = useRef(onClose);
+
+  useEffect(() => {
+    onSuccessRef.current = onSuccess;
+    onCloseRef.current = onClose;
+  }, [onSuccess, onClose]);
+
+  const cancelActiveSession = useCallback((useKeepalive = false) => {
+    const activeState = stateRef.current;
+    if (!activeState) return;
+    stateRef.current = "";
+    fetch(`/api/oauth/adcode?state=${encodeURIComponent(activeState)}`, {
+      method: "DELETE",
+      ...(useKeepalive ? { keepalive: true } : {}),
+    }).catch(() => {});
+  }, []);
+
+  const handleClose = useCallback(() => {
+    cancelActiveSession(false);
+    setPhase("waiting");
+    setGithubData(null);
+    setSessionState("");
     setError(null);
-    setLoading(false);
-    setSuccessInfo(null);
-  };
+    onCloseRef.current?.();
+  }, [cancelActiveSession]);
 
-  const handleClose = () => {
-    reset();
-    onClose();
-  };
-
-  const handleSubmit = async (action) => {
+  const startGithubFlow = useCallback(async () => {
+    cancelActiveSession(false);
+    setPhase("waiting");
+    setGithubData(null);
+    setSessionState("");
     setError(null);
-    setSuccessInfo(null);
-    setLoading(true);
 
     try {
-      let payload = { action };
-      if (action === "login" || action === "register") {
-        if (!email.trim() || !password.trim()) {
-          throw new Error("Email dan password wajib diisi.");
-        }
-        if (action === "register" && password.trim().length < 6) {
-          throw new Error("Password minimal 6 karakter.");
-        }
-        payload.email = email.trim();
-        payload.password = password.trim();
-      } else if (action === "token") {
-        if (!token.trim()) {
-          throw new Error("Enter the ADCode refresh token or idToken.");
-        }
-        payload.token = token.trim();
-      }
-
       const res = await fetch("/api/oauth/adcode", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
+        body: JSON.stringify({ action: "start_github" }),
       });
-
       const data = await res.json();
-      if (!res.ok || !data.success) {
-        throw new Error(data.error || "Gagal melakukan otentikasi ADCode.");
+      if (!res.ok || !data.success || !data.state || !data.userCode || !data.verificationUri) {
+        throw new Error(data.error || "Failed to start GitHub Device Flow");
       }
-
-      if (data.message) {
-        setSuccessInfo({
-          title: "Pendaftaran Berhasil!",
-          message: data.message,
-          note: "Cek inbox atau folder spam email Anda untuk mengklik link verifikasi ADCode agar akun aktif.",
-        });
-      }
-
-      onSuccess?.();
-      if (!data.message) {
-        handleClose();
+      stateRef.current = data.state;
+      setSessionState(data.state);
+      const completeUrl =
+        data.verificationUriComplete ||
+        `${data.verificationUri}?user_code=${encodeURIComponent(data.userCode)}`;
+      setGithubData({
+        userCode: data.userCode,
+        verificationUri: data.verificationUri,
+        verificationUriComplete: completeUrl,
+        intervalSec: Math.max(5, Number(data.intervalSec || 5)),
+      });
+      if (typeof window !== "undefined") {
+        window.open(completeUrl, "_blank", "noopener,noreferrer");
       }
     } catch (err) {
-      setError(err.message);
-    } finally {
-      setLoading(false);
+      setError(err?.message || "Failed to start GitHub Device Flow");
+      setPhase("error");
     }
-  };
+  }, [cancelActiveSession]);
+
+  // Auto-start GitHub Device Flow when opened; clean up session when closed.
+  useEffect(() => {
+    if (isOpen) {
+      if (!openedRef.current) {
+        openedRef.current = true;
+        startGithubFlow();
+      }
+      return;
+    }
+
+    openedRef.current = false;
+    if (stateRef.current) {
+      cancelActiveSession(true);
+    }
+    setPhase("waiting");
+    setGithubData(null);
+    setSessionState("");
+    setError(null);
+  }, [isOpen, startGithubFlow, cancelActiveSession]);
+
+  // Poll GitHub Device Flow honoring server interval/slow_down with clean teardown.
+  useEffect(() => {
+    if (!isOpen || phase !== "waiting" || !sessionState || !githubData) return;
+
+    let cancelled = false;
+    let timerId = null;
+    let delayMs = Math.max(5000, githubData.intervalSec * 1000);
+    const controller = new AbortController();
+
+    const scheduleNext = () => {
+      if (cancelled) return;
+      timerId = setTimeout(tick, delayMs);
+    };
+
+    const tick = async () => {
+      if (cancelled) return;
+      try {
+        const res = await fetch("/api/oauth/adcode", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "poll_github", state: sessionState }),
+          signal: controller.signal,
+        });
+        const data = await res.json().catch(() => ({}));
+        if (cancelled) return;
+
+        if (data.status === "done") {
+          stateRef.current = "";
+          onSuccessRef.current?.();
+          return;
+        }
+        if (data.status === "error") {
+          stateRef.current = "";
+          setError(data.error || "GitHub authentication failed");
+          setPhase("error");
+          return;
+        }
+        if (Number.isFinite(data.intervalSec) && data.intervalSec > 0) {
+          delayMs = Math.max(5000, data.intervalSec * 1000);
+        }
+      } catch (err) {
+        if (err?.name === "AbortError" || cancelled) return;
+      }
+      scheduleNext();
+    };
+
+    scheduleNext();
+    return () => {
+      cancelled = true;
+      if (timerId) clearTimeout(timerId);
+      controller.abort();
+    };
+  }, [isOpen, phase, sessionState, githubData]);
+
+  // Ensure any active session is cancelled on unmount.
+  useEffect(() => {
+    return () => {
+      if (stateRef.current) cancelActiveSession(true);
+    };
+  }, [cancelActiveSession]);
+
+  const modalTitle = `Connect ${providerInfo?.name || "ADCode Tagflow"}`;
+  const deviceLoginUrl = githubData?.verificationUriComplete || githubData?.verificationUri || "";
 
   return (
-    <Modal
-      isOpen={isOpen}
-      title="Connect ADCode Tagflow"
-      onClose={handleClose}
-      className="max-w-md"
-    >
+    <Modal isOpen={isOpen} title={modalTitle} onClose={handleClose} size="lg">
       <div className="flex flex-col gap-4">
-        {/* Navigation Tabs */}
-        <div className="flex rounded-lg bg-surface-raised/70 p-1 border border-border/40 text-xs font-medium">
-          <button
-            type="button"
-            onClick={() => { setTab("login"); setError(null); }}
-            className={`flex-1 py-1.5 px-2 rounded-md transition-all text-center ${
-              tab === "login"
-                ? "bg-primary text-white shadow-sm font-semibold"
-                : "text-muted hover:text-foreground"
-            }`}
-          >
-            Sign In
-          </button>
-          <button
-            type="button"
-            onClick={() => { setTab("register"); setError(null); }}
-            className={`flex-1 py-1.5 px-2 rounded-md transition-all text-center ${
-              tab === "register"
-                ? "bg-primary text-white shadow-sm font-semibold"
-                : "text-muted hover:text-foreground"
-            }`}
-          >
-            Daftar Akun
-          </button>
-          <button
-            type="button"
-            onClick={() => { setTab("token"); setError(null); }}
-            className={`flex-1 py-1.5 px-2 rounded-md transition-all text-center ${
-              tab === "token"
-                ? "bg-primary text-white shadow-sm font-semibold"
-                : "text-muted hover:text-foreground"
-            }`}
-          >
-            Token
-          </button>
-        </div>
-
-        {/* Error Alert */}
-        {error && (
-          <div className="p-3 rounded-lg bg-rose-500/10 border border-rose-500/30 text-rose-600 dark:text-rose-400 text-xs flex items-start gap-2">
-            <span className="material-symbols-outlined text-base shrink-0 mt-0.5">error</span>
-            <span>{error}</span>
-          </div>
-        )}
-
-        {/* Success Info */}
-        {successInfo && (
-          <div className="p-3 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-emerald-700 dark:text-emerald-400 text-xs flex flex-col gap-1.5">
-            <div className="font-semibold flex items-center gap-1.5">
-              <span className="material-symbols-outlined text-base">check_circle</span>
-              {successInfo.title || "Terkoneksi ke ADCode!"}
-            </div>
-            {successInfo.message && (
-              <p className="text-xs text-foreground/90 mt-1 leading-relaxed">
-                {successInfo.message}
-              </p>
-            )}
-            {successInfo.note && (
-              <div className="text-[10px] text-muted-foreground mt-1">
-                {successInfo.note}
-              </div>
-            )}
-            <Button
-              className="mt-2 w-full"
-              size="sm"
-              onClick={handleClose}
-            >
-              Selesai & Tutup
-            </Button>
-          </div>
-        )}
-
-        {!successInfo && (
+        {/* GitHub Device Code Flow — 1:1 visual parity with OAuthModal.js */}
+        {phase === "waiting" && (
           <>
-            {/* Tab 1: Login */}
-            {tab === "login" && (
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  handleSubmit("login");
-                }}
-                className="flex flex-col gap-3"
-              >
-                <p className="text-xs text-muted-foreground">
-                  Login menggunakan akun email dan password ADCode yang sudah terverifikasi.
-                </p>
-                <Input
-                  label="Email"
-                  type="email"
-                  placeholder="user@example.com"
-                  value={email}
-                  onChange={(e) => setEmail(e.target.value)}
-                  disabled={loading}
-                  required
-                />
-                <Input
-                  label="Password"
-                  type="password"
-                  placeholder="Password akun ADCode"
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  disabled={loading}
-                  required
-                />
-                <div className="flex justify-end gap-2 mt-2">
-                  <Button type="button" variant="ghost" onClick={handleClose} disabled={loading}>
-                    Cancel
-                  </Button>
-                  <Button type="submit" loading={loading} disabled={loading}>
-                    Sign In & Connect
-                  </Button>
+            <div className="text-center py-4">
+              <p className="text-sm text-text-muted mb-4">
+                Visit the login URL below and authorize:
+              </p>
+              {githubData ? (
+                <>
+                  <div className="bg-sidebar p-4 rounded-lg mb-4">
+                    <p className="text-xs text-text-muted mb-1">Login URL</p>
+                    <div className="flex items-center gap-2">
+                      <code className="flex-1 text-sm break-all">{deviceLoginUrl}</code>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        icon={copied === "login_url" ? "check" : "content_copy"}
+                        onClick={() => copy(deviceLoginUrl, "login_url")}
+                        disabled={!deviceLoginUrl}
+                      />
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        icon="open_in_new"
+                        onClick={() => window.open(deviceLoginUrl, "_blank", "noopener,noreferrer")}
+                        disabled={!deviceLoginUrl}
+                      >
+                        Open
+                      </Button>
+                    </div>
+                  </div>
+                  <div className="bg-primary/10 p-4 rounded-lg">
+                    <p className="text-xs text-text-muted mb-1">Your Code</p>
+                    <div className="flex items-center justify-center gap-2">
+                      <p className="text-2xl font-mono font-bold text-primary">
+                        {githubData.userCode}
+                      </p>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        icon={copied === "user_code" ? "check" : "content_copy"}
+                        onClick={() => copy(githubData.userCode, "user_code")}
+                      />
+                    </div>
+                  </div>
+                </>
+              ) : (
+                <div className="bg-sidebar p-4 rounded-lg text-sm text-text-muted">
+                  Requesting GitHub device code...
                 </div>
-              </form>
-            )}
+              )}
+            </div>
 
-            {/* Tab 2: Register */}
-            {tab === "register" && (
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  handleSubmit("register");
-                }}
-                className="flex flex-col gap-3"
-              >
-                <p className="text-xs text-muted-foreground">
-                  Daftarkan email baru ke backend ADCode Firebase. Link verifikasi email akan otomatis dikirim ke inbox/spam Anda.
-                </p>
-                <Input
-                  label="Email Baru"
-                  type="email"
-                  placeholder="user@example.com"
-                  value={email}
-                  onChange={(e) => setEmail(e.target.value)}
-                  disabled={loading}
-                  required
-                />
-                <Input
-                  label="Password (min. 6 karakter)"
-                  type="password"
-                  placeholder="Buat password baru"
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  disabled={loading}
-                  required
-                />
-                <div className="flex justify-end gap-2 mt-2">
-                  <Button type="button" variant="ghost" onClick={handleClose} disabled={loading}>
-                    Cancel
-                  </Button>
-                  <Button type="submit" loading={loading} disabled={loading}>
-                    Daftar & Connect
-                  </Button>
-                </div>
-              </form>
-            )}
-
-            {/* Tab 3: Token Import */}
-            {tab === "token" && (
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  handleSubmit("token");
-                }}
-                className="flex flex-col gap-3"
-              >
-                <p className="text-xs text-muted-foreground">
-                  Have a refreshToken or idToken from the ADCode desktop app? Paste it here.
-                </p>
-                <Input
-                  label="Firebase Refresh Token / ID Token"
-                  type="textarea"
-                  placeholder="AMf-vBx..."
-                  value={token}
-                  onChange={(e) => setToken(e.target.value)}
-                  disabled={loading}
-                  required
-                />
-                <div className="flex justify-end gap-2 mt-2">
-                  <Button type="button" variant="ghost" onClick={handleClose} disabled={loading}>
-                    Cancel
-                  </Button>
-                  <Button type="submit" loading={loading} disabled={loading}>
-                    Import Token
-                  </Button>
-                </div>
-              </form>
-            )}
+            <div className="flex items-center justify-center gap-2 text-sm text-text-muted">
+              <span className="material-symbols-outlined animate-spin">progress_activity</span>
+              Waiting for authorization...
+            </div>
           </>
+        )}
+
+        {/* Error Step — matches OAuthModal.js */}
+        {phase === "error" && (
+          <div className="text-center py-6">
+            <div className="size-16 mx-auto mb-4 rounded-full bg-danger-bg flex items-center justify-center">
+              <span className="material-symbols-outlined text-3xl text-danger">error</span>
+            </div>
+            <h3 className="text-lg font-semibold mb-2">Connection Failed</h3>
+            <p className="text-sm text-danger mb-4">{error}</p>
+            <div className="flex gap-2">
+              <Button onClick={startGithubFlow} variant="secondary" fullWidth>
+                Try Again
+              </Button>
+              <Button onClick={handleClose} variant="ghost" fullWidth>
+                Cancel
+              </Button>
+            </div>
+          </div>
         )}
       </div>
     </Modal>
@@ -291,7 +255,7 @@ export default function AdcodeAuthModal({ isOpen, providerInfo, onSuccess, onClo
 
 AdcodeAuthModal.propTypes = {
   isOpen: PropTypes.bool.isRequired,
-  providerInfo: PropTypes.object,
+  providerInfo: PropTypes.shape({ name: PropTypes.string }),
   onSuccess: PropTypes.func,
   onClose: PropTypes.func.isRequired,
 };

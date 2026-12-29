@@ -276,6 +276,59 @@ export async function updateProviderConnection(id, data) {
   return result;
 }
 
+
+export async function bulkUpdateConnectionProxies(assignments = []) {
+  const list = Array.isArray(assignments) ? assignments : [];
+  if (list.length === 0) return { updated: 0 };
+  const db = await getAdapter();
+  const now = new Date().toISOString();
+  let updated = 0;
+  db.transaction(() => {
+    for (const item of list) {
+      if (!item?.id) continue;
+      const row = db.get(`SELECT * FROM providerConnections WHERE id = ?`, [item.id]);
+      if (!row) continue;
+      const existing = rowToConn(row);
+      const psdOld = existing.providerSpecificData || {};
+      const nextEnabled = item.connectionProxyEnabled !== false;
+      const nextPoolId = item.proxyPoolId ?? null;
+      const nextUrl = item.connectionProxyUrl || "";
+      const noProxyVal = item.connectionNoProxy ?? psdOld.connectionNoProxy ?? "127.0.0.1,localhost,";
+      if (
+        psdOld.connectionProxyEnabled === nextEnabled &&
+        (psdOld.proxyPoolId ?? null) === nextPoolId &&
+        (psdOld.connectionProxyPoolId ?? null) === nextPoolId &&
+        (psdOld.connectionProxyUrl || "") === nextUrl &&
+        (psdOld.connectionNoProxy ?? "") === noProxyVal &&
+        existing.connectionProxyEnabled === nextEnabled &&
+        (existing.proxyPoolId ?? null) === nextPoolId &&
+        (existing.connectionProxyUrl || "") === nextUrl
+      ) {
+        continue;
+      }
+      const psd = { ...psdOld };
+      psd.connectionProxyEnabled = nextEnabled;
+      psd.proxyPoolId = nextPoolId;
+      psd.connectionProxyPoolId = nextPoolId;
+      psd.connectionProxyUrl = nextUrl;
+      psd.connectionNoProxy = noProxyVal;
+      const merged = {
+        ...existing,
+        providerSpecificData: psd,
+        connectionProxyEnabled: nextEnabled,
+        proxyPoolId: nextPoolId,
+        connectionProxyPoolId: nextPoolId,
+        connectionProxyUrl: nextUrl,
+        connectionNoProxy: noProxyVal,
+        updatedAt: now,
+      };
+      upsert(db, merged);
+      updated += 1;
+    }
+  });
+  return { updated };
+}
+
 export async function deleteProviderConnection(id) {
   const db = await getAdapter();
   let ok = false;

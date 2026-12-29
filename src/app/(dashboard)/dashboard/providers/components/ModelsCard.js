@@ -13,14 +13,14 @@ export function ModelRow({ model, fullModel, copied, onCopy, testStatus, isCusto
   const iconColor = testStatus === "ok" ? "#22c55e" : testStatus === "error" ? "#ef4444" : undefined;
 
   return (
-    <div className={`group min-w-0 max-w-full px-3 py-2 rounded-lg border ${borderColor} hover:bg-sidebar/50`}>
-      <div className="flex items-center gap-2">
-        <span className="material-symbols-outlined text-base" style={iconColor ? { color: iconColor } : undefined}>
+    <div className={`group flex h-full w-full min-w-0 max-w-full items-center px-3 py-2.5 rounded-lg border ${borderColor} hover:bg-sidebar/50`}>
+      <div className="flex w-full min-w-0 items-center gap-2">
+        <span className="material-symbols-outlined shrink-0 text-base" style={iconColor ? { color: iconColor } : undefined}>
           {testStatus === "ok" ? "check_circle" : testStatus === "error" ? "cancel" : "smart_toy"}
         </span>
-        <div className="flex flex-col gap-1 min-w-0">
-          <code className="text-xs text-text-muted font-mono bg-sidebar px-1.5 py-0.5 rounded min-w-0 truncate" title={fullModel}>{fullModel}</code>
-          {model.name && <span className="text-[9px] text-text-muted/70 italic pl-1 truncate" title={model.name}>{model.name}</span>}
+        <div className="flex flex-1 flex-col gap-1 min-w-0">
+          <code className="text-xs text-text-muted font-mono bg-sidebar px-1.5 py-0.5 rounded w-fit max-w-full truncate" title={fullModel}>{fullModel}</code>
+          {model.name && <span className="text-[9px] text-text-muted/70 italic pl-0.5 truncate" title={model.name}>{model.name}</span>}
         </div>
         {onTest && (
           <div className="relative group/btn">
@@ -216,13 +216,13 @@ export default function ModelsCard({ providerId, kindFilter, providerAliasOverri
 
   return (
     <>
-      <Card>
+      <Card className="min-w-0">
         <div className="flex items-center justify-between mb-4">
           <h2 className="text-lg font-semibold">Models{kindFilter ? ` - ${kindFilter.toUpperCase()}` : ""}</h2>
         </div>
         {testError && <p className="text-xs text-red-500 mb-3 break-words">{testError}</p>}
 
-        <div className="flex flex-wrap gap-3">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
           {displayModels.map((model) => {
             const fullModel = `${providerAlias}/${model.id}`;
             const existingAlias = Object.entries(modelAliases).find(([, m]) => m === fullModel)?.[0];
@@ -262,7 +262,7 @@ export default function ModelsCard({ providerId, kindFilter, providerAliasOverri
 
           <button
             onClick={() => setShowAddCustomModel(true)}
-            className="flex items-center gap-1.5 px-3 py-2 rounded-lg border border-dashed border-black/15 dark:border-white/15 text-xs text-text-muted hover:text-primary hover:border-primary/40 transition-colors"
+            className="flex min-h-[54px] w-full items-center justify-center gap-1.5 px-3 py-2.5 rounded-lg border border-dashed border-black/15 dark:border-white/15 text-xs text-text-muted hover:text-primary hover:border-primary/40 transition-colors cursor-pointer"
           >
             <span className="material-symbols-outlined text-sm">add</span>
             Add Model

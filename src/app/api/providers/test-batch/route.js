@@ -4,6 +4,7 @@ import { getProviderConnections } from "@/models";
 export const dynamic = "force-dynamic";
 import {
   FREE_PROVIDERS,
+  FREE_TIER_PROVIDERS,
   OAUTH_PROVIDERS,
   APIKEY_PROVIDERS,
   OPENAI_COMPATIBLE_PREFIX,
@@ -14,16 +15,16 @@ import { testSingleConnection } from "../[id]/test/testUtils.js";
 function getAuthGroup(providerId, connection = null) {
   // Prioritize authType from connection if available
   if (connection?.authType) {
+    if (connection.authType === "none") return "free";
     if (connection.authType === "oauth") {
-      // Check if it's a free provider
-      if (FREE_PROVIDERS[providerId]) return "free";
+      if (FREE_PROVIDERS[providerId] || FREE_TIER_PROVIDERS[providerId]) return "free";
       return "oauth";
     }
     return connection.authType;
   }
   
   // Fallback to constants
-  if (FREE_PROVIDERS[providerId]) return "free";
+  if (FREE_PROVIDERS[providerId] || FREE_TIER_PROVIDERS[providerId]) return "free";
   if (OAUTH_PROVIDERS[providerId]) return "oauth";
   if (APIKEY_PROVIDERS[providerId]) return "apikey";
   if (
@@ -83,37 +84,45 @@ export async function POST(request) {
       });
     }
 
-    const results = [];
-    for (const conn of connectionsToTest) {
-      try {
-        const data = await testSingleConnection(conn.id);
-        results.push({
-          provider: conn.provider,
-          connectionId: conn.id,
-          connectionName: conn.name || conn.email || conn.provider,
-          authType: conn.authType || getAuthGroup(conn.provider, conn),
-          valid: data.valid,
-          latencyMs: data.latencyMs || 0,
-          error: data.error || null,
-          diagnosis: data.diagnosis || null,
-          statusCode: data.statusCode || null,
-          testedAt: data.testedAt || new Date().toISOString(),
-        });
-      } catch (error) {
-        results.push({
-          provider: conn.provider,
-          connectionId: conn.id,
-          connectionName: conn.name || conn.email || conn.provider,
-          authType: conn.authType || getAuthGroup(conn.provider, conn),
-          valid: false,
-          latencyMs: 0,
-          error: error.message,
-          diagnosis: { type: "network_error", source: "local", code: null, message: error.message },
-          statusCode: null,
-          testedAt: new Date().toISOString(),
-        });
-      }
-    }
+    const results = new Array(connectionsToTest.length);
+    const concurrency = Math.max(1, Math.min(Number(body.concurrency) || 12, 24, connectionsToTest.length));
+    let cursor = 0;
+    await Promise.all(
+      Array.from({ length: concurrency }, async () => {
+        while (cursor < connectionsToTest.length) {
+          const i = cursor++;
+          const conn = connectionsToTest[i];
+          try {
+            const data = await testSingleConnection(conn.id);
+            results[i] = {
+              provider: conn.provider,
+              connectionId: conn.id,
+              connectionName: conn.name || conn.email || conn.provider,
+              authType: conn.authType || getAuthGroup(conn.provider, conn),
+              valid: data.valid,
+              latencyMs: data.latencyMs || 0,
+              error: data.error || null,
+              diagnosis: data.diagnosis || null,
+              statusCode: data.statusCode || null,
+              testedAt: data.testedAt || new Date().toISOString(),
+            };
+          } catch (error) {
+            results[i] = {
+              provider: conn.provider,
+              connectionId: conn.id,
+              connectionName: conn.name || conn.email || conn.provider,
+              authType: conn.authType || getAuthGroup(conn.provider, conn),
+              valid: false,
+              latencyMs: 0,
+              error: error.message,
+              diagnosis: { type: "network_error", source: "local", code: null, message: error.message },
+              statusCode: null,
+              testedAt: new Date().toISOString(),
+            };
+          }
+        }
+      })
+    );
 
     return NextResponse.json({
       mode,

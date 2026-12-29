@@ -6,11 +6,14 @@
 //   3. PATTERN_CAPABILITIES                     — glob match, ordered specific -> generic
 //   4. DEFAULT_CAPABILITIES                     — safe floor (always returned)
 //
-// Two extra layers then refine the result:
+// Three extra layers then refine the result:
 //   • the synced catalog — modalities keyed by model, limits keyed by provider
 //     + model, refreshed from models.dev in the background. It reads a file, so
 //     the server installs it via setCatalogSource(); this module stays free of
 //     node:fs because the dashboard bundles it into the browser too.
+//   • the caps the user declared for a custom model — "Add custom model" saves a
+//     checkbox per capability next to the model. They live in the database, so
+//     the server installs that reader via setCustomCapsSource() as well.
 //   • visionPatterns.js — name-based vision detection, last resort so a model
 //     nobody has catalogued yet still accepts images.
 // Modalities only ever turn a capability ON. Limits from the catalog overlay
@@ -218,14 +221,36 @@ const DEVIN_CLI_GPT_CAPS = { vision: true, reasoning: true, search: true, thinki
  * Provider-specific capability overrides. Keyed by provider alias/id.
  */
 export const PROVIDER_CAPABILITIES = {
+  // The unversioned alias tracks the newest Flash-Lite (3.5 today), which only *gemini* would match (no thinking)
+  "google-ai-plan": {
+    "gemini-flash-lite-latest": { vision: true, audioInput: true, videoInput: true, reasoning: true, search: true, thinkingFormat: "gemini-level", thinkingCanDisable: false, contextWindow: 1048576, maxOutput: 65536 },
+  },
+  minimax: {
+    "MiniMax-M4": { tools: true, vision: true, reasoning: true, thinkingFormat: "claude-adaptive", thinkingCanDisable: false, contextWindow: 1000000, maxOutput: 262144 },
+  },
   // NVIDIA NIM is OpenAI-compatible → rejects MiniMax/GLM native `thinking` field.
   // Force openai reasoning_effort format for its reasoning models. #issue
   "nvidia": {
-    "minimaxai/minimax-m2.7": { reasoning: true, thinkingFormat: "openai", thinkingCanDisable: false, contextWindow: 200000, maxOutput: 131072 },
-    "minimaxai/minimax-m3": { vision: true, reasoning: true, thinkingFormat: "openai", thinkingCanDisable: false, contextWindow: 512000, maxOutput: 131072 },
-    "z-ai/glm-5.2": { reasoning: true, thinkingFormat: "openai", contextWindow: 200000, maxOutput: 128000 },
-    "deepseek-ai/deepseek-v4-pro": { reasoning: true, thinkingFormat: "openai", contextWindow: 1000000, maxOutput: 65536 },
-    "deepseek-ai/deepseek-v4-flash": { reasoning: true, thinkingFormat: "openai", contextWindow: 1000000, maxOutput: 65536 },
+    "nvidia/nemotron-3.5-bolt-e4b": { tools: true, contextWindow: 128000, maxOutput: 8192 },
+    "nvidia/nemotron-3.5-lightning-30b-a3b": { tools: false, reasoning: true, thinkingFormat: "openai", contextWindow: 128000, maxOutput: 8192 },
+    "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning": { tools: false, reasoning: true, thinkingFormat: "openai", contextWindow: 128000, maxOutput: 8192 },
+    // Hosted endpoint accepted 1,000,057 prompt tokens and the streamed Read/Edit/Read fixture (2026-11-13).
+    "nvidia/nemotron-3-ultra-550b-a55b": { tools: true, reasoning: true, thinkingFormat: "openai", contextWindow: 1000000, maxOutput: 8192 },
+    "poolside/laguna-xs-2.1": { tools: true, contextWindow: 200000, maxOutput: 32000 },
+    "meta/llama-guard-4-12b": { tools: false, contextWindow: 128000, maxOutput: 4096 },
+    "nvidia/riva-translate-4b-instruct-v2": { tools: false, contextWindow: 128000, maxOutput: 4096 },
+    "meta/llama-3.3-70b-instruct": { tools: true, contextWindow: 128000, maxOutput: 4096 },
+    "minimaxai/minimax-m2.7": { tools: false, reasoning: true, thinkingFormat: "openai", thinkingCanDisable: false, contextWindow: 200000, maxOutput: 131072 },
+    // NIM 422s ("input rejected by content safety screening") on MiniMax's native `thinking`
+    // object; without this entry the global *minimax* pattern sends it. Verified on NIM
+    // 2026-12-02: tools (single/parallel/multi-turn) OK, 267k prompt tokens accepted.
+    // NIM lists text+image+video input, so vision must be stated here: this override
+    // short-circuits the *minimax-m3* pattern that otherwise supplied it.
+    "minimaxai/minimax-m3.1-flash": { tools: true, vision: true, reasoning: true, thinkingFormat: "openai", thinkingCanDisable: false, contextWindow: 262144, maxOutput: 131072 },
+    "minimaxai/minimax-m3": { tools: false, vision: true, reasoning: true, thinkingFormat: "openai", thinkingCanDisable: false, contextWindow: 512000, maxOutput: 131072 },
+    "z-ai/glm-5.2": { tools: false, reasoning: true, thinkingFormat: "openai", contextWindow: 200000, maxOutput: 128000 },
+    "deepseek-ai/deepseek-v4-pro": { tools: true, reasoning: true, thinkingFormat: "openai", contextWindow: 1000000, maxOutput: 65536 },
+    "deepseek-ai/deepseek-v4-flash": { tools: true, reasoning: true, thinkingFormat: "openai", contextWindow: 1000000, maxOutput: 65536 },
   },
   // glm-5.3-flash on OpenCode Go is served by a backend that rejects the z.ai
   // `thinking` object (400: unknown field "thinking") and wants reasoning_effort.
@@ -253,6 +278,13 @@ export const PROVIDER_CAPABILITIES = {
   "github": {
     "claude-haiku-5.5": { vision: true, pdf: true, reasoning: true, search: true, thinkingFormat: "claude-adaptive", contextWindow: 1000000, maxOutput: 128000 },
   },
+  "adcode": {
+    "tagflow-code-flash-1": { tools: true, reasoning: true, thinkingFormat: "openai", contextWindow: 1000000, maxOutput: 50000 },
+    "tagflow-code-27b": { tools: true, reasoning: true, thinkingFormat: "openai", contextWindow: 262144, maxOutput: 50000 },
+    "gpt-6-luna": { tools: true, reasoning: true, thinkingFormat: "openai", contextWindow: 1050000, maxOutput: 50000 },
+    "xpl-deepseek-v4.1-flash": { tools: true, reasoning: true, thinkingFormat: "openai", contextWindow: 1048576, maxOutput: 50000 },
+    "xpl-deepseek-v4.1-flash-1017": { tools: true, reasoning: true, thinkingFormat: "openai", contextWindow: 1048576, maxOutput: 50000 },
+  },
   "codex": {
     "gpt-6.1-sol":               { vision: true, reasoning: true, search: true, thinkingFormat: "openai", contextWindow: 272000, maxOutput: 128000 },
     "gpt-6.1-terra":             { vision: true, reasoning: true, search: true, thinkingFormat: "openai", contextWindow: 500000, maxOutput: 128000 },
@@ -275,6 +307,9 @@ export const PROVIDER_CAPABILITIES = {
     "gpt-5.6-luna-review":       CODEX_GPT_56_DEFAULT_CAPS,
   },
   "kiro": {
+    // "auto" is a router mode, not a model in the synced catalog. Without an
+    // explicit entry it resolves to vision:false and image turns are stripped.
+    "auto": { vision: true },
     "gpt-5.6-sol": KIRO_GPT_5_6_CAPABILITIES,
     "gpt-5.6-terra": KIRO_GPT_5_6_CAPABILITIES,
     "gpt-5.6-luna": KIRO_GPT_5_6_CAPABILITIES,
@@ -420,6 +455,7 @@ PROVIDER_CAPABILITIES.cx = PROVIDER_CAPABILITIES.codex;
 PROVIDER_CAPABILITIES.dv = PROVIDER_CAPABILITIES["devin-cli"];
 PROVIDER_CAPABILITIES.devin = PROVIDER_CAPABILITIES["devin-cli"];
 // The global mcode site serves the same catalog — share the capability table.
+PROVIDER_CAPABILITIES["minimax-cn"] = PROVIDER_CAPABILITIES.minimax;
 PROVIDER_CAPABILITIES["minimax-code-global"] = PROVIDER_CAPABILITIES["minimax-code"];
 
 /**
@@ -545,7 +581,16 @@ export const PATTERN_CAPABILITIES = [
   // will occur if the thinking.type parameter is set to disabled)." Set on the
   // pattern rather than an exact entry so both glm-5.3 and glm-5.3-flash get it
   // while keeping thinkingEffortSupported:true, which the pattern owns. #4409
-  { pattern: "*glm-5.3*",       caps: { reasoning: true, thinkingFormat: "zai", thinkingEffortSupported: true, thinkingCanDisable: false, contextWindow: 1000000, maxOutput: 128000 } },
+  // GLM-5.4 follows the same rules (docs.z.ai/guides/llm/glm-5.4: "Text parameters
+  // are consistent with GLM-5.3", 1M context, 128K output; thinking-mode docs list
+  // GLM-5.4 with 5.3 as forced thinking that cannot be disabled). Without this entry
+  // it fell through to "*glm-5*": 200k window and thinkingCanDisable:true.
+  // GLM-5.4 is z.ai's first flagship with native vision (docs.z.ai/guides/llm/glm-5.4:
+  // input is text, image, video and file; providers declare the text,image,video
+  // modality). Without the three flags below, stripUnsupportedModalities drops
+  // image_url/video_url before forwarding, so multimodal requests fail silently.
+  { pattern: "*glm-5.4*",       caps: { vision: true, videoInput: true, pdf: true, reasoning: true, thinkingFormat: "zai", thinkingEffortSupported: true, thinkingCanDisable: false, contextWindow: 1000000, maxOutput: 128000 } },
+  { pattern: "*glm-5.3*",      caps: { reasoning: true, thinkingFormat: "zai", thinkingEffortSupported: true, thinkingCanDisable: false, contextWindow: 1000000, maxOutput: 128000 } },
   // 5.2 keeps its 1M window. thinkingCanDisable is deliberately NOT set here:
   // the exact MODEL_CAPABILITIES entry for glm-5.2 (added Sep 2026) already
   // declares it false, and that predates this fix — z.ai's docs suggest 5.2 can
@@ -714,25 +759,55 @@ function getCatalogSource() {
   return globalThis.__9rCatalogSource || null;
 }
 
-// Apply the synced catalog + name heuristic on top of a table-resolved result.
-// Strictly additive: a capability already true stays true, and a false one only
-// flips when an outside source positively declares support.
-function refine(base, provider, model) {
+// The caps a user declared for a custom model use the same arrangement, for
+// the same reason: their reader touches the database, which the browser has no
+// access to.
+let customCapsSource = null;
+
+/**
+ * Install the custom-model declared-caps reader (server only).
+ * @param {{ getDeclaredCaps: (provider: string, model: string) => object|null } | null} source
+ */
+export function setCustomCapsSource(source) {
+  customCapsSource = source;
+  if (typeof globalThis !== "undefined") globalThis.__9rCustomCapsSource = source;
+}
+
+function getCustomCapsSource() {
+  if (typeof globalThis === "undefined") return customCapsSource;
+  return globalThis.__9rCustomCapsSource || null;
+}
+
+// Apply the synced catalog, the declared caps and the name heuristic on top of a
+// table-resolved result. Strictly additive: a capability already true stays
+// true, and a false one only flips when an outside source positively declares
+// support.
+function refine(base, catalogProvider, model, provider) {
   const result = { ...DEFAULT_CAPABILITIES, ...base };
 
   const source = getCatalogSource();
   if (source) {
-    const modalities = source.getModalities(provider, model);
+    const modalities = source.getModalities(catalogProvider, model);
     if (modalities) {
       for (const key of MODALITY_KEYS) {
         if (modalities[key] === true) result[key] = true;
       }
     }
 
-    const limits = source.getLimits(provider, model);
+    const limits = source.getLimits(catalogProvider, model);
     if (limits) {
       if (limits.contextWindow > 0) result.contextWindow = limits.contextWindow;
       if (limits.maxOutput > 0) result.maxOutput = limits.maxOutput;
+    }
+  }
+
+  // A custom model's id says nothing about what its endpoint accepts. What the
+  // user ticked for it only ever turns a capability on: an explicit true is the
+  // declaration, and only booleans the result already carries can flip.
+  const declared = getCustomCapsSource()?.getDeclaredCaps(provider, model);
+  if (declared) {
+    for (const key of Object.keys(declared)) {
+      if (typeof result[key] === "boolean") result[key] = true;
     }
   }
 
@@ -778,17 +853,26 @@ function isCommandCodeTextOnly(model) {
   }
   return false;
 }
-// freepi free-tier accounts reject ALL image input (403 image_input_not_allowed),
-// regardless of model vision flags from models.dev. Force vision:false so the
-// modality stripper removes images before they ever reach freepi.
-export function getCapabilitiesForModel(provider, model) {
-  const caps = _getCapabilitiesForModel(provider, model);
-  if (provider === "freepi") caps.vision = false;
+function finalizeProviderCapabilities(caps, provider) {
+  if (provider === "deepseek-web" || provider === "dsw" || provider === "deepseek-cookie") {
+    return {
+      ...caps,
+      vision: true,
+      pdf: true,
+      tools: true,
+    };
+  }
+  if (provider === "chatgpt-web" || provider === "cgw" || provider === "chatgpt-cookie") {
+    return {
+      ...caps,
+      tools: true,
+    };
+  }
   return caps;
 }
 
-function _getCapabilitiesForModel(provider, model) {
-  if (!model) return { ...DEFAULT_CAPABILITIES };
+export function getCapabilitiesForModel(provider, model, catalogProvider = provider) {
+  if (!model) return finalizeProviderCapabilities({ ...DEFAULT_CAPABILITIES }, provider);
 
   // Canonical exact lookup strips vendor prefix: "anthropic/claude-opus-4.7" -> "claude-opus-4.7".
   const baseModel = model.includes("/") ? model.split("/").pop() : model;
@@ -806,15 +890,37 @@ function _getCapabilitiesForModel(provider, model) {
       thinkingEffortSupported: true,
       vision: !isCommandCodeTextOnly(model),
       contextWindow: 1000000,
-      maxOutput: 384000,
+      // The Command Code gateway (including the `cmc` wire alias) rejects
+      // max_tokens above 200000. Publishing the generic 384k pattern here
+      // makes clients that trust /v1/models send a request the upstream
+      // rejects, so advertise the cap the route actually enforces (#5268).
+      maxOutput: 200000,
     };
+  }
+
+  // 0.5 FreePI (freepi / fp / free-pi): accurate native vision vs OCR-bridged text-only + reasoning.
+  // Native vision models (verified from https://api.freepi.ai/client-version) keep raw image blocks;
+  // text-only models keep vision:false here so imageVision plugin converts images to real Tesseract OCR text
+  // instead of sending raw images that FreePI rejects with 403 image_input_not_allowed.
+  if (provider === "freepi" || provider === "fp" || provider === "free-pi") {
+    return finalizeProviderCapabilities({
+      ...DEFAULT_CAPABILITIES,
+      tools: true,
+      vision: isFreePiNativeVisionModel(baseModel),
+      reasoning: true,
+      thinkingFormat: "openai",
+      thinkingEffortSupported: true,
+      thinkingCanDisable: true,
+      contextWindow: 850000,
+      maxOutput: 65536,
+    }, provider);
   }
 
   // 1. Provider-specific override
   if (provider) {
     const providerCaps = PROVIDER_CAPABILITIES[provider];
-    if (providerCaps?.[model]) return { ...DEFAULT_CAPABILITIES, ...providerCaps[model] };
-    if (providerCaps?.[baseModel]) return { ...DEFAULT_CAPABILITIES, ...providerCaps[baseModel] };
+    if (providerCaps?.[model]) return finalizeProviderCapabilities({ ...DEFAULT_CAPABILITIES, ...providerCaps[model] }, provider);
+    if (providerCaps?.[baseModel]) return finalizeProviderCapabilities({ ...DEFAULT_CAPABILITIES, ...providerCaps[baseModel] }, provider);
   }
 
   // 1.5 AWS Quick agent modes (any openai-compatible node, model ids
@@ -824,24 +930,55 @@ function _getCapabilitiesForModel(provider, model) {
   if (String(provider || "").startsWith("openai-compatible-") && ["smart", "balanced", "advanced", "fast"].includes(baseModel)) {
     return refine(
       { vision: true, reasoning: baseModel !== "fast", thinkingFormat: "openai", thinkingCanDisable: true, contextWindow: 1000000, maxOutput: 64000 },
-      provider, model
+      catalogProvider, model, provider
     );
   }
 
   // 2. Canonical exact, then catalog overlay so provider-scoped models.dev
   //    deltas still apply. Step 1 above still short-circuits.
-  if (MODEL_CAPABILITIES[baseModel]) return refine(MODEL_CAPABILITIES[baseModel], provider, model);
-  if (MODEL_CAPABILITIES[model]) return refine(MODEL_CAPABILITIES[model], provider, model);
+  const normalizedModel = baseModel.replace(/^glm-(\d+)-(\d+)(?=-|$)/i, "glm-$1.$2");
+  const exact = MODEL_CAPABILITIES[baseModel] || MODEL_CAPABILITIES[model] || MODEL_CAPABILITIES[normalizedModel];
+  if (exact) return finalizeProviderCapabilities(refine(exact, catalogProvider, model, provider), provider);
 
   // 3. Pattern match (first match wins), refined by catalog + name heuristic
   for (const { pattern, caps } of PATTERN_CAPABILITIES) {
-    if (matchPattern(pattern, baseModel) || matchPattern(pattern, model)) {
-      return refine(caps, provider, model);
+    if (matchPattern(pattern, normalizedModel) || matchPattern(pattern, model)) {
+      return finalizeProviderCapabilities(refine(caps, catalogProvider, model, provider), provider);
     }
   }
 
   // 4. Floor
-  return refine(null, provider, model);
+  return finalizeProviderCapabilities(refine(null, catalogProvider, model, provider), provider);
+}
+
+// Verified native multimodal vision models from live https://api.freepi.ai/client-version
+export const FREEPI_NATIVE_VISION_MODELS = new Set([
+  "particle",
+  "glm-5.3-flash",
+  "claude-opus-5.6",
+  "claude-sonnet-5.6",
+  "gemini-4-carbon",
+  "gemini-4-hydrogen",
+  "gemini-4-neon",
+  "glm-5.4",
+  "gpt-6.2-astra",
+  "gpt-6.3-astra",
+  "hy4-flash",
+  "inkling-2-mini",
+  "kimi-k3.1-pro",
+  "mimo-v2.6-flash",
+  "mistral-5-flash",
+  "mistral-5-nano",
+  "qwen3.7-flash",
+  "qwen4-35b-a3b",
+]);
+
+export function normalizeFreePiModelId(model) {
+  return String(model || "").trim().toLowerCase().replace(/^(?:freepi|fp|free-pi)\//, "").replace(/:free$/, "");
+}
+
+export function isFreePiNativeVisionModel(model) {
+  return FREEPI_NATIVE_VISION_MODELS.has(normalizeFreePiModelId(model));
 }
 
 // Gemini 4 (Argon) drops sampling params and requires functionResponse-last merged user turns.

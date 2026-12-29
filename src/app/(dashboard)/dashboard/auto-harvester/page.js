@@ -104,8 +104,8 @@ function AsnDetailBox({ title, info }) {
 export default function AutoHarvesterPage() {
   const [status, setStatus] = useState(null);
   const [loading, setLoading] = useState(true);
-  const [target, setTarget] = useState(15);
-  const [maxScan, setMaxScan] = useState(15000);
+  const [target, setTarget] = useState(100);
+  const [maxScan, setMaxScan] = useState(25000);
   const [loop, setLoop] = useState(15);
   const [strictNoProxyFlag, setStrictNoProxyFlag] = useState(true);
   const [customFeedsText, setCustomFeedsText] = useState("");
@@ -130,6 +130,7 @@ export default function AutoHarvesterPage() {
   const pollRef = useRef(null);
   const feedsInitializedRef = useRef(false);
   const loopInitializedRef = useRef(false);
+  const strictInitializedRef = useRef(false);
 
   const loadStatus = useCallback(async () => {
     try {
@@ -145,6 +146,10 @@ export default function AutoHarvesterPage() {
         if (!loopInitializedRef.current) {
           if (Number.isFinite(Number(data.targetCount))) setTarget(String(data.targetCount));
           if (Number.isFinite(Number(data.maxCandidates))) setMaxScan(String(data.maxCandidates));
+        }
+        if (!strictInitializedRef.current && typeof data.strictNoProxyFlag === "boolean") {
+          strictInitializedRef.current = true;
+          setStrictNoProxyFlag(data.strictNoProxyFlag);
         }
         if (!loopInitializedRef.current && Number.isFinite(Number(data.loopIntervalMinutes)) && Number(data.loopIntervalMinutes) > 0) {
           loopInitializedRef.current = true;
@@ -210,7 +215,28 @@ export default function AutoHarvesterPage() {
 
   const stopHarvest = () => sendAction({ action: "stop" }, setBusy, "Stopped");
   const pruneAndReverify = () => sendAction({ action: "prune", strictNoProxyFlag }, setPruning, "Prune started");
-  const distributeFairly = () => sendAction({ action: "distribute" }, setDistributing, "Distributed fairly");
+  const handleStrictToggle = async (nextVal) => {
+    const val = Boolean(nextVal);
+    strictInitializedRef.current = true;
+    setStrictNoProxyFlag(val);
+    setToast(null);
+    try {
+      const res = await fetch("/api/harvester", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "set-config", strictNoProxyFlag: val }),
+      });
+      const { ok, data } = await safeReadJson(res);
+      setToast({
+        ok: ok && data.success !== false,
+        msg: data?.message || data?.error || (val ? "Anti-429 ON: Datacenter & flagged blocked" : "Anti-429 OFF: Datacenter & flagged allowed"),
+      });
+      await loadStatus();
+    } catch (e) {
+      setToast({ ok: false, msg: e?.message || "Failed to update Anti-429 setting" });
+    }
+  };
+  const distributeFairly = () => sendAction({ action: "distribute", strictNoProxyFlag }, setDistributing, "Distributed fairly");
 
   const probeAllPools = async () => {
     setProbingAll(true);
@@ -500,7 +526,7 @@ export default function AutoHarvesterPage() {
                   id="harv-target"
                   type="number"
                   min="1"
-                  max="200"
+                  max="8000"
                   value={target}
                   onChange={(e) => setTarget(e.target.value)}
                   disabled={running}
@@ -538,8 +564,15 @@ export default function AutoHarvesterPage() {
             </div>
 
             <div className="flex items-center justify-between gap-3 text-xs pt-2 border-t border-border-subtle">
-              <span className="text-text-muted">Block Proxy-Flagged IPs (Anti-429)</span>
-              <Toggle checked={strictNoProxyFlag} onChange={setStrictNoProxyFlag} disabled={running} />
+              <div className="flex flex-col min-w-0">
+                <span className="text-text-muted">Block Proxy-Flagged IPs (Anti-429)</span>
+                <span className="text-[10px] text-text-muted/70">
+                  {strictNoProxyFlag
+                    ? "ON: Datacenter & proxy-flagged blocked (Pure Residential only)"
+                    : "OFF: Datacenter & proxy-flagged allowed into pool"}
+                </span>
+              </div>
+              <Toggle checked={strictNoProxyFlag} onChange={handleStrictToggle} disabled={running || pruning || distributing || probingAll} />
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-border-subtle">

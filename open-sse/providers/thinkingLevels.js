@@ -100,6 +100,13 @@ const PATTERN_THINKING = [
   { provider: "minimax-code", pattern: "MiniMax-M3", levels: ["none", "high"] },
   { provider: "minimax-code-global", pattern: "MiniMax-M3.1*", levels: ["low", "medium", "high", "xhigh", "max"] },
   { provider: "minimax-code-global", pattern: "MiniMax-M3", levels: ["none", "high"] },
+  // ADCode Tagflow Flash 1 (probed live 2026-12-19): accepts none|low|high;
+  // minimal, medium, and xhigh fail upstream with stream-interrupted / 502.
+  // tagflow-code-27b accepts the full openai set via FORMAT_LEVELS.openai.
+  { provider: "adcode", pattern: "tagflow-code-flash-1*", levels: ["none", "low", "high"] },
+  // FreePI (freepi / fp): OpenAI-format reasoning_effort bridged across all catalog models.
+  { provider: "freepi", pattern: "*", levels: ["none", "low", "medium", "high", "xhigh"] },
+  { provider: "fp", pattern: "*", levels: ["none", "low", "medium", "high", "xhigh"] },
 ];
 
 // OpenAI documents reasoning.effort "max" for GPT-5.6 and GPT-6 (#5186). The codex rows

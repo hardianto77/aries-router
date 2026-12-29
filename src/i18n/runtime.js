@@ -8,12 +8,8 @@ let reloadCallbacks = [];
 
 // Read locale from cookie
 function getLocaleFromCookie() {
-  if (typeof document === "undefined") return DEFAULT_LOCALE;
-  const cookie = document.cookie
-    .split(";")
-    .find((c) => c.trim().startsWith(`${LOCALE_COOKIE}=`));
-  const value = cookie ? decodeURIComponent(cookie.split("=")[1]) : DEFAULT_LOCALE;
-  return normalizeLocale(value);
+  // Forced English UI (2026-12): language switcher disabled per owner request.
+  return DEFAULT_LOCALE;
 }
 
 // Load translation map

@@ -1,4 +1,8 @@
+import { execFile } from "node:child_process";
 import sharp from "sharp";
+
+const OCR_TIMEOUT_MS = 10000;
+const OCR_MAX_DIM = 2048;
 
 /**
  * Extracts raw buffer and mime type from an image block (OpenAI or Claude shape).
@@ -37,10 +41,31 @@ export function extractImageBuffer(block) {
   return null;
 }
 
+function runTesseractOcr(pngBuffer) {
+  return new Promise((resolve) => {
+    try {
+      const child = execFile(
+        "tesseract",
+        ["stdin", "stdout", "-l", "eng+ind", "--psm", "6"],
+        { timeout: OCR_TIMEOUT_MS, maxBuffer: 2 * 1024 * 1024 },
+        (err, stdout) => {
+          if (err) return resolve("");
+          resolve(String(stdout || "").trim());
+        }
+      );
+      child.stdin.on("error", () => {});
+      child.stdin.end(pngBuffer);
+    } catch {
+      resolve("");
+    }
+  });
+}
+
 /**
- * Automatic OCR & Text Extractor Script.
- * Inspects image buffer, parses dimensions, format, density, and extracts text metadata/chunks.
- * Returns a structured markdown text transcription of the image content.
+ * Automatic OCR & Text Extractor.
+ * Parses dimensions/format/metadata via sharp and runs real Tesseract OCR (eng+ind)
+ * on raster images so text-only models (including bridged FreePI models) can read
+ * text inside screenshots and photos accurately.
  *
  * @param {Buffer} buffer - Image buffer
  * @param {string} [mimeType] - Mime type
@@ -93,16 +118,35 @@ export async function convertImageToTextScript(buffer, mimeType = "image/png") {
       }
     }
 
+    // 4. Real pixel OCR via Tesseract (eng+ind) for raster images
+    if (format !== "SVG" && (meta.width || 0) >= 8 && (meta.height || 0) >= 8) {
+      try {
+        const normalizedPng = await sharp(buffer)
+          .rotate()
+          .resize({ width: OCR_MAX_DIM, height: OCR_MAX_DIM, fit: "inside", withoutEnlargement: true })
+          .grayscale()
+          .normalize()
+          .png()
+          .toBuffer();
+        const ocrText = await runTesseractOcr(normalizedPng);
+        if (ocrText) {
+          extractedTextParts.push(ocrText);
+        }
+      } catch {
+        /* fall back to metadata only */
+      }
+    }
+
     // Build OCR / Image Transcript
     let contentSection = "";
     if (extractedTextParts.length > 0) {
       contentSection = `Extracted Text Content:\n${extractedTextParts.join("\n")}`;
     } else {
-      contentSection = `Visual Specifications: ${format} Image (${dimensions}, ${space}, channels: ${meta.channels || 3}).\n(Image transcribed via Auto OCR Script for model processing).`;
+      contentSection = `Visual Specifications: ${format} Image (${dimensions}, ${space}, channels: ${meta.channels || 3}). No readable text detected by OCR.`;
     }
 
-    return `\n\n--- [Auto Image-to-Text Conversion] ---\nFile Format: ${format} (${dimensions})\n${contentSection}\n---------------------------------------\n\n`;
-  } catch (err) {
+    return `\n\n--- [Image-to-Text OCR Bridge] ---\nFile Format: ${format} (${dimensions})\n${contentSection}\n---------------------------------\n\n`;
+  } catch {
     return `\n\n[Image-to-Text: Attached image (${mimeType})]`;
   }
 }

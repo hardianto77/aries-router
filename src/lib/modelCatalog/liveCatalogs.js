@@ -15,6 +15,7 @@
 // them.
 
 import { getProviderConnections } from "@/lib/db/repos/connectionsRepo.js";
+import { getProviderNodes } from "@/lib/db/repos/nodesRepo.js";
 import { makeKv } from "@/lib/db/helpers/kvStore.js";
 import {
   isAnthropicCompatibleProvider,
@@ -41,7 +42,7 @@ const STARTUP_DELAY_MS = 1500;
 const ON_DEMAND_THROTTLE_MS = 15 * 1000;
 const COMPATIBLE_FETCH_TIMEOUT_MS = 8000;
 
-export const INTERNAL_MODELS_FETCH_HEADER = "x-aries-internal-models-fetch";
+export const INTERNAL_MODELS_FETCH_HEADER = "x-9r-internal-models-fetch";
 
 const catalogCache = new Map();
 let lastRefreshAt = 0;
@@ -171,12 +172,14 @@ function catalogKey(providerId, conn) {
   return `${providerId}:${conn?.id ?? "noauth"}`;
 }
 
-async function fetchCompatibleModelIds(connection) {
+async function fetchCompatibleModelIds(connection, nodeMap = null) {
   if (!connection?.apiKey) return [];
 
-  const baseUrl = typeof connection?.providerSpecificData?.baseUrl === "string"
-    ? connection.providerSpecificData.baseUrl.trim().replace(/\/$/, "")
-    : "";
+  const rawBaseUrl =
+    (typeof connection?.providerSpecificData?.baseUrl === "string" && connection.providerSpecificData.baseUrl.trim())
+    || (typeof nodeMap?.get(connection?.provider)?.baseUrl === "string" && nodeMap.get(connection?.provider).baseUrl.trim())
+    || "";
+  const baseUrl = rawBaseUrl.replace(/\/$/, "");
 
   if (!baseUrl) return [];
 
@@ -253,7 +256,7 @@ function persist(key, payload) {
     .catch(() => {});
 }
 
-async function resolveCatalog(conn, providerId) {
+async function resolveCatalog(conn, providerId, { nodeMap = null, candidateConns = null } = {}) {
   const entry = { providerId, connId: conn?.id ?? "noauth" };
   const key = catalogKey(providerId, conn);
   const resolver = liveResolverFor(providerId, conn);
@@ -272,10 +275,14 @@ async function resolveCatalog(conn, providerId) {
   }
 
   if (needsCompatibleCatalog(providerId, conn)) {
-    const ids = await fetchCompatibleModelIds(conn);
-    if (ids.length > 0) {
-      entry.ids = ids;
-      persist(`compat:${key}`, { ids });
+    const candidates = Array.isArray(candidateConns) && candidateConns.length > 0 ? candidateConns : [conn];
+    for (const candidate of candidates.slice(0, 3)) {
+      const ids = await fetchCompatibleModelIds(candidate, nodeMap);
+      if (ids.length > 0) {
+        entry.ids = ids;
+        persist(`compat:${key}`, { ids });
+        break;
+      }
     }
   }
 
@@ -308,8 +315,21 @@ async function hydrate(connections) {
   if (pending.length > 0) await Promise.all(pending);
 }
 
+export function getLiveCatalogVersion() {
+  return lastRefreshAt;
+}
+
 export function getConnectionCatalog(conn) {
-  return catalogCache.get(catalogKey(conn?.provider, conn)) || null;
+  const exact = catalogCache.get(catalogKey(conn?.provider, conn));
+  if (exact) return exact;
+  if (conn?.provider) {
+    for (const entry of catalogCache.values()) {
+      if (entry.providerId === conn.provider && (entry.models?.length || entry.ids?.length)) {
+        return entry;
+      }
+    }
+  }
+  return null;
 }
 
 // Providers that ask for a live catalog and have nothing cached yet. The
@@ -347,16 +367,30 @@ export async function refreshLiveCatalogs({ reason = "scheduled" } = {}) {
     return null;
   }
 
-  const seen = new Set();
-  const tasks = [];
+  let nodeMap = new Map();
+  try {
+    const nodes = await getProviderNodes();
+    nodeMap = new Map(nodes.map((n) => [n.id, n]));
+  } catch {}
+
+  const connsByProvider = new Map();
   for (const conn of connections) {
     const providerId = conn?.provider;
     if (!providerId) continue;
     if (!liveResolverFor(providerId, conn) && !needsCompatibleCatalog(providerId, conn)) continue;
-    seen.add(catalogKey(providerId, conn));
+    if (!connsByProvider.has(providerId)) connsByProvider.set(providerId, []);
+    connsByProvider.get(providerId).push(conn);
+  }
+
+  const seen = new Set();
+  const tasks = [];
+  for (const [providerId, list] of connsByProvider.entries()) {
+    const primary = list[0];
+    const key = catalogKey(providerId, primary);
+    seen.add(key);
     tasks.push(
-      resolveCatalog(conn, providerId).then((entry) => {
-        catalogCache.set(catalogKey(providerId, conn), entry);
+      resolveCatalog(primary, providerId, { nodeMap, candidateConns: list }).then((entry) => {
+        catalogCache.set(key, entry);
       }),
     );
   }

@@ -147,6 +147,12 @@ import p156 from "./freepi.js";
 import p157 from "./venice.js";
 import p158 from "./aws-quick.js";
 import p159 from "./jetbrains.js";
+import p160 from "./gptme.js";
+import p161 from "./kilo-free.js";
+import p162 from "./desearch.js";
+import p163 from "./google-ai-plan.js";
+import p164 from "./chatgpt.js";
+import p165 from "./adcode.js";
 
 export default [
   p0,
@@ -298,4 +304,10 @@ export default [
   p157,
   p158,
   p159,
+  p160,
+  p161,
+  p162,
+  p163,
+  p164,
+  p165,
 ];

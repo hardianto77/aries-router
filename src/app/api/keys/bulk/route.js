@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { cookies } from "next/headers";
 import { getDashboardAuthSession } from "@/lib/auth/dashboardSession";
-import { getApiKeys, updateApiKey } from "@/lib/db/repos/apiKeysRepo.js";
+import { getApiKeys, updateApiKey, deleteApiKey } from "@/lib/db/repos/apiKeysRepo.js";
 import { recordSecurityEvent } from "@/lib/db/repos/securityLogRepo.js";
 
 export const dynamic = "force-dynamic";
@@ -104,5 +104,55 @@ export async function PATCH(request) {
   } catch (error) {
     console.log("Error bulk-updating keys:", error);
     return NextResponse.json({ error: "Failed to bulk update keys" }, { status: 500 });
+  }
+}
+
+export async function DELETE(request) {
+  try {
+    const cookieStore = await cookies();
+    const session = await getDashboardAuthSession(cookieStore.get("auth_token")?.value);
+    if (!session || session.role === "apikey") {
+      return NextResponse.json({ error: "Only a password sign-in can bulk delete keys" }, { status: 403 });
+    }
+
+    const body = await request.json().catch(() => ({}));
+    const ids = Array.isArray(body?.ids) ? [...new Set(body.ids.map(String).filter(Boolean))] : [];
+    if (!ids.length) {
+      return NextResponse.json({ error: "No keys selected" }, { status: 400 });
+    }
+
+    let deleted = 0;
+    const failed = [];
+    for (const id of ids) {
+      try {
+        const ok = await deleteApiKey(id);
+        if (ok) deleted += 1;
+        else failed.push(id);
+      } catch {
+        failed.push(id);
+      }
+    }
+
+    if (deleted > 0) {
+      await recordSecurityEvent({
+        eventType: "api_key_bulk_deleted",
+        severity: "info",
+        actor: "Dashboard password user",
+        method: "DELETE",
+        path: "/api/keys/bulk",
+        status: 200,
+        detail: `${deleted} key(s) deleted in bulk`,
+      });
+    }
+
+    return NextResponse.json({
+      success: true,
+      deleted,
+      failed,
+      requested: ids.length,
+    });
+  } catch (error) {
+    console.log("Error bulk-deleting keys:", error);
+    return NextResponse.json({ error: "Failed to bulk delete keys" }, { status: 500 });
   }
 }

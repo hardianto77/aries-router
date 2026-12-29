@@ -8,6 +8,7 @@ let defaultKeyProvisionInFlight = false;
 import { useState, useEffect, useRef, useCallback } from "react";
 import PropTypes from "prop-types";
 import { Card, Button, Input, Select, Modal, CardSkeleton, Toggle, ConfirmModal, ModelSelectModal, SegmentedControl } from "@/shared/components";
+import PageShell from "@/shared/components/PageShell";
 import { useCopyToClipboard } from "@/shared/hooks/useCopyToClipboard";
 import { nextResetAt, formatDuration } from "@/shared/utils/interval";
 import { useNow } from "@/shared/hooks/useNow";
@@ -56,10 +57,10 @@ const LIMIT_KIND_OPTIONS = [
     label: "Token volume",
     blurb: "Adds up prompt and completion tokens, so a long conversation costs more than a short one.",
     icon: "data_usage",
-    tone: "text-sky-400",
-    tint: "bg-sky-500/10",
-    chip: "bg-sky-500/15",
-    border: "border-sky-500/60",
+    tone: "text-info",
+    tint: "bg-info/10",
+    chip: "bg-info/15",
+    border: "border-info/60",
     glow: "shadow-[0_0_0_1px_rgba(56,189,248,0.25),0_8px_24px_-12px_rgba(56,189,248,0.55)]",
   },
   {
@@ -67,10 +68,10 @@ const LIMIT_KIND_OPTIONS = [
     label: "USD spend",
     blurb: "Charges every call at the model's price in USD and starts over at midnight UTC.",
     icon: "payments",
-    tone: "text-emerald-400",
-    tint: "bg-emerald-500/10",
-    chip: "bg-emerald-500/15",
-    border: "border-emerald-500/60",
+    tone: "text-success",
+    tint: "bg-success/10",
+    chip: "bg-success/15",
+    border: "border-success/60",
     glow: "shadow-[0_0_0_1px_rgba(52,211,153,0.25),0_8px_24px_-12px_rgba(52,211,153,0.55)]",
   },
   {
@@ -78,10 +79,10 @@ const LIMIT_KIND_OPTIONS = [
     label: "Request count",
     blurb: "Counts calls instead of size, so a huge prompt and a tiny one cost the same.",
     icon: "bolt",
-    tone: "text-violet-400",
-    tint: "bg-violet-500/10",
-    chip: "bg-violet-500/15",
-    border: "border-violet-500/60",
+    tone: "text-primary",
+    tint: "bg-primary/10",
+    chip: "bg-primary/15",
+    border: "border-primary/60",
     glow: "shadow-[0_0_0_1px_rgba(167,139,250,0.25),0_8px_24px_-12px_rgba(167,139,250,0.55)]",
   },
 ];
@@ -211,7 +212,7 @@ function LimitBadge({ entry }) {
   return (
     <span className={cn(
       "text-xs max-w-full truncate px-2 py-0.5 rounded font-medium",
-      exhausted ? "bg-red-500/10 text-red-500" : "bg-primary/10 text-primary"
+      exhausted ? "bg-danger/10 text-danger" : "bg-primary/10 text-primary"
     )}>
       Usage: {formatLimitValue(kind, used)} / {cap > 0 ? formatLimitValue(kind, cap) : "Unlimited"}
     </span>
@@ -354,6 +355,9 @@ export default function APIPageClient({ machineId }) {
   // written until Apply, and only the fields the operator ticks are sent.
   const [selectedKeyIds, setSelectedKeyIds] = useState(() => new Set());
   const [showBulkEdit, setShowBulkEdit] = useState(false);
+  const [keySearch, setKeySearch] = useState("");
+  const [showQuickSnippet, setShowQuickSnippet] = useState(false);
+  const [activeSnippetTab, setActiveSnippetTab] = useState("curl");
   const [loading, setLoading] = useState(true);
   const [showAddModal, setShowAddModal] = useState(false);
   const [newKeyName, setNewKeyName] = useState("");
@@ -1348,18 +1352,211 @@ const scopedModelPatterns =
   }
 
   const currentEndpoint = baseUrl;
+  const anthropicBaseUrl = String(currentEndpoint || "").replace(/\/v1\/?$/, "");
+  const filteredKeys = keys.filter((k) => {
+    const q = keySearch.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      (k.name && String(k.name).toLowerCase().includes(q)) ||
+      (k.key && String(k.key).toLowerCase().includes(q)) ||
+      (k.allowedModels && String(k.allowedModels).toLowerCase().includes(q))
+    );
+  });
+
+  const handleBulkDelete = () => {
+    const ids = Array.from(selectedKeyIds);
+    if (!ids.length) return;
+    setConfirmState({
+      title: `Delete ${ids.length} API Key${ids.length === 1 ? "" : "s"}`,
+      message: `Are you sure you want to permanently delete ${ids.length} selected key${ids.length === 1 ? "" : "s"}?`,
+      confirmText: "Delete",
+      variant: "danger",
+      onConfirm: async () => {
+        try {
+          const res = await fetch("/api/keys/bulk", {
+            method: "DELETE",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ ids }),
+          });
+          if (res.ok) {
+            setKeys((prev) => prev.filter((k) => !selectedKeyIds.has(k.id)));
+            setSelectedKeyIds(new Set());
+          }
+        } catch (error) {
+          console.log("Error bulk deleting keys:", error);
+        } finally {
+          setConfirmState(null);
+        }
+      },
+    });
+  };
+
+  const getQuickSnippet = (lang) => {
+    const keyStr = keys[0]?.key || "<YOUR_API_KEY>";
+    if (lang === "python") {
+      return `from openai import OpenAI
+
+client = OpenAI(base_url="${currentEndpoint}", api_key="${keyStr}")
+res = client.chat.completions.create(
+    model="glm/glm-4.5-flash",
+    messages=[{"role": "user", "content": "Hello"}]
+)
+print(res.choices[0].message.content)`;
+    }
+    if (lang === "node") {
+      return `import OpenAI from "openai";
+
+const client = new OpenAI({ baseURL: "${currentEndpoint}", apiKey: "${keyStr}" });
+const res = await client.chat.completions.create({
+  model: "glm/glm-4.5-flash",
+  messages: [{ role: "user", content: "Hello" }]
+});
+console.log(res.choices[0].message.content);`;
+    }
+    return `curl ${currentEndpoint}/chat/completions \
+  -H "Authorization: Bearer ${keyStr}" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"glm/glm-4.5-flash","messages":[{"role":"user","content":"Hello"}]}'`;
+  };
 
   return (
-    <div className="flex flex-col gap-8">
-      {/* Endpoint Card */}
-      <Card className="p-4 sm:p-6">
-        <h2 className="text-lg font-semibold mb-4 flex items-center gap-2">
-          <span className="material-symbols-outlined text-primary">api</span>
-          API Endpoint
-        </h2>
+    <PageShell className="min-w-0 max-w-full overflow-x-hidden">
+    <div className="flex flex-col gap-6 min-w-0 pb-12 lg:pb-6">
+      {/* 1. Endpoint Console Card (Aries Router format & UI) */}
+      <Card className="p-4 sm:p-6 min-w-0 overflow-hidden">
+        <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between mb-4">
+          <div className="flex items-center gap-2 flex-wrap min-w-0">
+            <span className="material-symbols-outlined text-primary">api</span>
+            <h2 className="text-base sm:text-lg font-semibold text-text-main">
+              API Endpoint
+            </h2>
+            <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-success/10 border border-success/30 text-success text-[10.5px] font-mono">
+              <span className="size-1.5 rounded-full bg-success animate-pulse" />
+              ONLINE
+            </span>
+          </div>
+          <span className={`inline-flex items-center gap-1 self-start sm:self-auto px-2.5 py-0.5 rounded-full text-[11px] font-medium border ${
+            requireApiKey
+              ? "bg-primary/10 border-primary/25 text-primary"
+              : "bg-warning/10 border-warning/30 text-warning"
+          }`}>
+            <span className="material-symbols-outlined text-[13px]">
+              {requireApiKey ? "lock" : "lock_open"}
+            </span>
+            {requireApiKey ? "Auth Required" : "Public Endpoint"}
+          </span>
+        </div>
 
-        {/* Endpoint rows */}
-        <div className="flex flex-col gap-3 sm:gap-2.5">
+        {/* OpenAI & Anthropic quick copy rows */}
+        <div className="flex flex-col gap-2 mb-4 min-w-0">
+          <div className="flex items-center gap-1.5 rounded-lg border border-border bg-surface-2 p-1.5 min-w-0">
+            <span className="px-2 py-0.5 rounded bg-surface border border-border/60 font-mono text-[10px] font-semibold text-primary shrink-0">
+              OpenAI
+            </span>
+            <input
+              type="text"
+              readOnly
+              value={currentEndpoint}
+              className="flex-1 min-w-0 bg-transparent px-1.5 py-0.5 font-mono text-[11.5px] sm:text-xs text-text-main outline-none select-all"
+            />
+            <button
+              type="button"
+              onClick={() => copy(currentEndpoint, "gateway_openai_url")}
+              className="inline-flex items-center gap-1 rounded-md bg-surface px-2.5 py-1 text-xs font-medium text-text-main border border-border hover:border-primary/50 hover:text-primary transition-colors shrink-0"
+              title="Copy OpenAI Base URL"
+            >
+              <span className="material-symbols-outlined text-[15px] text-primary">
+                {copied === "gateway_openai_url" ? "check" : "content_copy"}
+              </span>
+              <span className="hidden sm:inline text-[11px]">{copied === "gateway_openai_url" ? "Copied" : "Copy"}</span>
+            </button>
+          </div>
+          <div className="flex items-center gap-1.5 rounded-lg border border-border bg-surface-2 p-1.5 min-w-0">
+            <span className="px-2 py-0.5 rounded bg-surface border border-border/60 font-mono text-[10px] font-semibold text-text-muted shrink-0">
+              Anthropic
+            </span>
+            <input
+              type="text"
+              readOnly
+              value={anthropicBaseUrl}
+              className="flex-1 min-w-0 bg-transparent px-1.5 py-0.5 font-mono text-[11.5px] sm:text-xs text-text-main outline-none select-all"
+            />
+            <button
+              type="button"
+              onClick={() => copy(anthropicBaseUrl, "gateway_anthropic_url")}
+              className="inline-flex items-center gap-1 rounded-md bg-surface px-2.5 py-1 text-xs font-medium text-text-main border border-border hover:border-primary/50 hover:text-primary transition-colors shrink-0"
+              title="Copy Anthropic Base URL"
+            >
+              <span className="material-symbols-outlined text-[15px] text-primary">
+                {copied === "gateway_anthropic_url" ? "check" : "content_copy"}
+              </span>
+              <span className="hidden sm:inline text-[11px]">{copied === "gateway_anthropic_url" ? "Copied" : "Copy"}</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Collapsible Quick Code Integration */}
+        <div className="mb-4 pb-4 border-b border-border/60">
+          <div className="flex items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={() => setShowQuickSnippet((v) => !v)}
+              className="inline-flex items-center gap-1.5 text-xs font-medium text-text-muted hover:text-primary transition-colors"
+            >
+              <span className="material-symbols-outlined text-[16px]">code</span>
+              <span>Quick Connect Snippet</span>
+              <span className="material-symbols-outlined text-[16px]">
+                {showQuickSnippet ? "expand_less" : "expand_more"}
+              </span>
+            </button>
+            {showQuickSnippet && (
+              <button
+                type="button"
+                onClick={() => copy(getQuickSnippet(activeSnippetTab), "quick_snippet_code")}
+                className="inline-flex items-center gap-1 text-[11px] font-mono text-text-muted hover:text-primary transition-colors"
+              >
+                <span className="material-symbols-outlined text-[14px]">
+                  {copied === "quick_snippet_code" ? "check" : "content_copy"}
+                </span>
+                <span>{copied === "quick_snippet_code" ? "Copied" : "Copy Code"}</span>
+              </button>
+            )}
+          </div>
+          {showQuickSnippet && (
+            <div className="mt-3 space-y-2 min-w-0">
+              <div className="flex items-center gap-1 flex-wrap">
+                {[
+                  { id: "curl", label: "cURL" },
+                  { id: "python", label: "Python" },
+                  { id: "node", label: "Node.js" },
+                ].map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setActiveSnippetTab(tab.id)}
+                    className={`px-2.5 py-1 rounded-md text-[11px] font-medium border transition-colors ${
+                      activeSnippetTab === tab.id
+                        ? "bg-primary/10 border-primary/40 text-primary"
+                        : "bg-surface-2 border-border/60 text-text-muted hover:text-text-main"
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+              <pre className="p-3 rounded-lg border border-border bg-surface-2 font-mono text-[11px] text-text-main overflow-x-auto whitespace-pre-wrap break-all leading-relaxed">
+                {getQuickSnippet(activeSnippetTab)}
+              </pre>
+            </div>
+          )}
+        </div>
+
+        {/* Network Routes (Local / Cloudflare Tunnel / Tailscale) */}
+        <h3 className="text-xs font-semibold uppercase tracking-wider text-text-muted mb-2.5 flex items-center gap-1.5">
+          <span className="material-symbols-outlined text-[15px] text-primary">hub</span>
+          Network Routes
+        </h3>
+        <div className="flex flex-col gap-3 sm:gap-2.5 min-w-0">
           {/* Local */}
           <EndpointRow
             label="Local"
@@ -1384,7 +1581,7 @@ const scopedModelPatterns =
               actions={(
                 <button
                   onClick={() => setShowDisableTunnelModal(true)}
-                  className="p-2 hover:bg-red-500/10 rounded-[var(--r-control)] text-red-500 transition-colors shrink-0"
+                  className="p-2 hover:bg-danger/10 rounded-[var(--r-control)] text-danger transition-colors shrink-0"
                   title="Disable Tunnel"
                   aria-label="Disable Tunnel"
                 >
@@ -1400,13 +1597,13 @@ const scopedModelPatterns =
               <div className="flex items-center gap-1.5 sm:gap-2 flex-1 min-w-0">
                 {tunnelEnabled && !tunnelLoading && !tunnelReachable ? (
                   <>
-                    <div className="min-w-0 flex-1 flex items-center gap-2 px-3 py-1.5 rounded border border-amber-300 dark:border-amber-800 bg-amber-500/5 text-xs sm:text-sm text-amber-600 dark:text-amber-400">
+                    <div className="min-w-0 flex-1 flex items-center gap-2 px-3 py-1.5 rounded border border-warning/35 bg-warning/10 text-xs sm:text-sm text-warning">
                       <span className="material-symbols-outlined animate-spin text-sm shrink-0">progress_activity</span>
                       <span className="truncate">{tunnelEverReachable ? "Tunnel reconnecting..." : "Tunnel checking..."}</span>
                     </div>
                     <button
                       onClick={() => setShowDisableTunnelModal(true)}
-                      className="p-2 hover:bg-red-500/10 rounded-[var(--r-control)] text-red-500 transition-colors shrink-0"
+                      className="p-2 hover:bg-danger/10 rounded-[var(--r-control)] text-danger transition-colors shrink-0"
                       title="Disable Tunnel"
                     >
                       <span className="material-symbols-outlined text-[18px]">power_settings_new</span>
@@ -1420,7 +1617,7 @@ const scopedModelPatterns =
                     </div>
                     <button
                       onClick={() => { setTunnelLoading(false); setTunnelProgress(""); }}
-                      className="p-2 hover:bg-red-500/10 rounded-[var(--r-control)] text-red-500 transition-colors shrink-0"
+                      className="p-2 hover:bg-danger/10 rounded-[var(--r-control)] text-danger transition-colors shrink-0"
                       title="Stop"
                     >
                       <span className="material-symbols-outlined text-[18px]">power_settings_new</span>
@@ -1428,7 +1625,7 @@ const scopedModelPatterns =
                   </>
                 ) : tunnelStatus?.type === "error" ? (
                   <>
-                    <div className="min-w-0 flex-1 flex items-center gap-2 px-3 py-1.5 rounded border border-red-300 dark:border-red-800 bg-red-500/5 text-xs sm:text-sm text-red-600 dark:text-red-400">
+                    <div className="min-w-0 flex-1 flex items-center gap-2 px-3 py-1.5 rounded border border-danger/35 bg-danger/10 text-xs sm:text-sm text-danger">
                       <span className="material-symbols-outlined text-sm shrink-0">error</span>
                       <span className="truncate">{tunnelStatus.message}</span>
                     </div>
@@ -1442,7 +1639,7 @@ const scopedModelPatterns =
                     </div>
                     <button
                       onClick={() => setTunnelChecking(false)}
-                      className="p-2 hover:bg-red-500/10 rounded-[var(--r-control)] text-red-500 transition-colors shrink-0"
+                      className="p-2 hover:bg-danger/10 rounded-[var(--r-control)] text-danger transition-colors shrink-0"
                       title="Stop"
                     >
                       <span className="material-symbols-outlined text-[18px]">power_settings_new</span>
@@ -1478,7 +1675,7 @@ const scopedModelPatterns =
               actions={(
                 <button
                   onClick={() => setShowDisableTsModal(true)}
-                  className="p-2 hover:bg-red-500/10 rounded-[var(--r-control)] text-red-500 transition-colors shrink-0"
+                  className="p-2 hover:bg-danger/10 rounded-[var(--r-control)] text-danger transition-colors shrink-0"
                   title="Disable Tailscale"
                   aria-label="Disable Tailscale"
                 >
@@ -1494,13 +1691,13 @@ const scopedModelPatterns =
               <div className="flex items-center gap-1.5 sm:gap-2 flex-1 min-w-0">
                 {tsEnabled && !tsLoading && !tsReachable ? (
                   <>
-                    <div className="min-w-0 flex-1 flex items-center gap-2 px-3 py-1.5 rounded border border-amber-300 dark:border-amber-800 bg-amber-500/5 text-xs sm:text-sm text-amber-600 dark:text-amber-400">
+                    <div className="min-w-0 flex-1 flex items-center gap-2 px-3 py-1.5 rounded border border-warning/35 bg-warning/10 text-xs sm:text-sm text-warning">
                       <span className="material-symbols-outlined animate-spin text-sm shrink-0">progress_activity</span>
                       <span className="truncate">{tsEverReachable ? "Tailscale reconnecting..." : "Tailscale checking..."}</span>
                     </div>
                     <button
                       onClick={() => setShowDisableTsModal(true)}
-                      className="p-2 hover:bg-red-500/10 rounded-[var(--r-control)] text-red-500 transition-colors shrink-0"
+                      className="p-2 hover:bg-danger/10 rounded-[var(--r-control)] text-danger transition-colors shrink-0"
                       title="Disable Tailscale"
                     >
                       <span className="material-symbols-outlined text-[18px]">power_settings_new</span>
@@ -1524,7 +1721,7 @@ const scopedModelPatterns =
                     )}
                     <button
                       onClick={() => { setTsLoading(false); setTsConnecting(false); setTsProgress(""); clearUserAuth(); }}
-                      className="p-2 hover:bg-red-500/10 rounded-[var(--r-control)] text-red-500 transition-colors shrink-0"
+                      className="p-2 hover:bg-danger/10 rounded-[var(--r-control)] text-danger transition-colors shrink-0"
                       title="Stop"
                     >
                       <span className="material-symbols-outlined text-[18px]">power_settings_new</span>
@@ -1532,7 +1729,7 @@ const scopedModelPatterns =
                   </>
                 ) : tsStatus?.type === "error" ? (
                   <>
-                    <div className="min-w-0 flex-1 flex items-center gap-2 px-3 py-1.5 rounded border border-red-300 dark:border-red-800 bg-red-500/5 text-xs sm:text-sm text-red-600 dark:text-red-400">
+                    <div className="min-w-0 flex-1 flex items-center gap-2 px-3 py-1.5 rounded border border-danger/35 bg-danger/10 text-xs sm:text-sm text-danger">
                       <span className="material-symbols-outlined text-sm shrink-0">error</span>
                       <span className="truncate">{tsStatus.message}</span>
                     </div>
@@ -1545,7 +1742,7 @@ const scopedModelPatterns =
                     onClick={() => {
                       handleOpenTsModal();
                     }}
-                    className="bg-linear-to-r from-indigo-500 to-purple-500 hover:from-indigo-600 hover:to-purple-600 text-white!"
+                    className="bg-primary hover:bg-primary-hover text-white!"
                   >
                     Enable
                   </Button>
@@ -1587,14 +1784,29 @@ const scopedModelPatterns =
 
       {/* API Keys */}
       <Card id="require-api-key" className="p-4 sm:p-6">
-        <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
-          <h2 className="text-lg font-semibold flex items-center gap-2">
+        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 mb-4">
+          <h2 className="text-lg font-semibold flex items-center gap-2 shrink-0">
             <span className="material-symbols-outlined text-primary">vpn_key</span>
             API Keys
+            <span className="text-xs font-mono font-normal text-text-muted">({keys.length})</span>
           </h2>
-          <Button icon="add" onClick={() => setShowAddModal(true)}>
-            Create Key
-          </Button>
+          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 min-w-0">
+            <div className="relative min-w-0">
+              <span className="material-symbols-outlined absolute left-2.5 top-1/2 -translate-y-1/2 text-text-muted text-[16px]">
+                search
+              </span>
+              <input
+                type="text"
+                placeholder="Filter keys..."
+                value={keySearch}
+                onChange={(e) => setKeySearch(e.target.value)}
+                className="w-full sm:w-48 pl-8 pr-3 py-1.5 rounded-lg border border-border bg-surface-2 text-xs text-text-main placeholder:text-text-muted focus:outline-none focus:border-primary"
+              />
+            </div>
+            <Button icon="add" onClick={() => setShowAddModal(true)} className="justify-center shrink-0">
+              Create Key
+            </Button>
+          </div>
         </div>
 
         {!isApiKeyUser && (
@@ -1650,6 +1862,9 @@ const scopedModelPatterns =
               <Button size="sm" variant="primary" onClick={() => setShowBulkEdit(true)}>
                 Edit
               </Button>
+              <Button size="sm" variant="danger" onClick={handleBulkDelete}>
+                Delete
+              </Button>
             </div>
           </div>
         )}
@@ -1665,9 +1880,15 @@ const scopedModelPatterns =
               Create Key
             </Button>
           </div>
+        ) : filteredKeys.length === 0 ? (
+          <div className="text-center py-8 rounded-lg border border-dashed border-border bg-surface-2/40">
+            <span className="material-symbols-outlined text-3xl text-text-muted opacity-50 mb-1 block">search_off</span>
+            <p className="text-sm font-medium text-text-main">No matching API keys</p>
+            <p className="text-xs text-text-muted mt-0.5">Try clearing your search filter.</p>
+          </div>
         ) : (
-          <div className="flex flex-col">
-            {keys.map((key) => {
+          <div className="flex flex-col gap-2.5 min-w-0">
+            {filteredKeys.map((key) => {
               const allowedList = parseAllowedModelsList(key.allowedModels);
               const modelsSummary = allowedList.length === 0
                 ? "All"
@@ -1677,7 +1898,7 @@ const scopedModelPatterns =
               return (
               <div
                 key={key.id}
-                className={`group flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3 py-3.5 border-b border-border/30 last:border-b-0 ${key.isActive === false ? "opacity-60" : ""}`}
+                className={`group relative overflow-hidden flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3 p-3.5 rounded-lg border border-border bg-surface transition-colors hover:border-primary/40 ${key.isActive === false ? "opacity-60 bg-surface-2/50" : "border-l-[3px] border-l-primary"}`}
               >
                 <div className="min-w-0 flex-1">
                     <div className="flex items-center justify-between gap-2">
@@ -1748,12 +1969,12 @@ const scopedModelPatterns =
                       )}
                       <span
                         title={allowedList.length > 0 ? allowedList.join(", ") : "All models"}
-                        className="text-xs max-w-full truncate px-2 py-0.5 rounded bg-blue-500/10 text-blue-500 font-medium"
+                        className="text-xs max-w-full truncate px-2 py-0.5 rounded bg-info/10 text-info font-medium"
                       >
                         Models: {modelsSummary}
                       </span>
                       {(key.rpmLimit > 0 || key.tpmLimit > 0) && (
-                        <span className="text-xs max-w-full truncate px-2 py-0.5 rounded bg-purple-500/10 text-purple-500 font-medium">
+                        <span className="text-xs max-w-full truncate px-2 py-0.5 rounded bg-primary/10 text-primary font-medium">
                           Rate: {key.rpmLimit > 0 ? `${key.rpmLimit} RPM` : ""}{key.rpmLimit > 0 && key.tpmLimit > 0 ? " · " : ""}{key.tpmLimit > 0 ? `${formatTokensNumber(key.tpmLimit)} TPM` : ""}
                         </span>
                       )}
@@ -1764,7 +1985,7 @@ const scopedModelPatterns =
                           <span className={`inline-flex items-center gap-1 text-xs max-w-full truncate px-2 py-0.5 rounded font-medium ${
                             isExpired
                               ? "bg-rose-500/15 text-rose-600 dark:text-rose-400 border border-rose-500/20"
-                              : "bg-amber-500/10 text-amber-600 dark:text-amber-400 border border-amber-500/20"
+                              : "bg-warning/10 text-warning border border-warning/25"
                           }`}>
                             <span className="material-symbols-outlined text-[13px] leading-none">
                               {isExpired ? "event_busy" : "timer"}
@@ -1842,7 +2063,7 @@ const scopedModelPatterns =
                   <button
                     onClick={() => handleDeleteKey(key.id)}
                     disabled={isOwnKey(key)}
-                    className={cn("p-2 hover:bg-red-500/10 rounded text-red-500 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition-all", isOwnKey(key) && "opacity-30 cursor-not-allowed")}
+                    className={cn("p-2 hover:bg-danger/10 rounded text-danger opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition-all", isOwnKey(key) && "opacity-30 cursor-not-allowed")}
                   >
                     <span className="material-symbols-outlined text-[18px]">delete</span>
                   </button>
@@ -1903,7 +2124,7 @@ const scopedModelPatterns =
                   <button
                     onClick={() => handleDeleteKey(key.id)}
                     disabled={isOwnKey(key)}
-                    className={cn("p-2 bg-red-500/10 hover:bg-red-500/20 rounded-[var(--r-control)] text-red-500 transition-all", isOwnKey(key) && "opacity-30 cursor-not-allowed")}
+                    className={cn("p-2 bg-danger/10 hover:bg-danger/20 rounded-[var(--r-control)] text-danger transition-all", isOwnKey(key) && "opacity-30 cursor-not-allowed")}
                     title="Delete key"
                   >
                     <span className="material-symbols-outlined text-[18px]">delete</span>
@@ -2068,7 +2289,7 @@ const scopedModelPatterns =
                       <button
                         type="button"
                         onClick={() => removeAllowedModel("create", m)}
-                        className="hover:text-red-500 transition-colors"
+                        className="hover:text-danger transition-colors"
                       >
                         <span className="material-symbols-outlined text-[14px]">close</span>
                       </button>
@@ -2229,7 +2450,7 @@ const scopedModelPatterns =
                       <button
                         type="button"
                         onClick={() => removeAllowedModel("edit", m)}
-                        className="hover:text-red-500 transition-colors"
+                        className="hover:text-danger transition-colors"
                       >
                         <span className="material-symbols-outlined text-[14px]">close</span>
                       </button>
@@ -2410,7 +2631,7 @@ const scopedModelPatterns =
           {/* Installed: show Connect button */}
           {tsInstalled === true && !tsInstalling && (
             <div className="flex flex-col gap-3">
-              <div className="flex items-center gap-2 text-sm text-green-600 dark:text-green-400">
+              <div className="flex items-center gap-2 text-sm text-success">
                 <span className="material-symbols-outlined text-[16px]">check_circle</span>
                 Tailscale installed
               </div>
@@ -2503,6 +2724,7 @@ const scopedModelPatterns =
         />
       )}
     </div>
+    </PageShell>
   );
 }
 

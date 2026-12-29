@@ -59,48 +59,67 @@ function AddCompatibleModal({ variant, isOpen, onClose, onCreated }) {
 
   const [formData, setFormData] = useState(initialFormData);
   const [submitting, setSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState("");
   const [checkKey, setCheckKey] = useState("");
   const [checkModelId, setCheckModelId] = useState("");
   const [validating, setValidating] = useState(false);
   const [validationResult, setValidationResult] = useState(null);
 
-  // openai: reset baseUrl when apiType changes; anthropic: reset checks when opened
+  const resetModalState = () => {
+    setFormData(initialFormData());
+    setCheckKey("");
+    setCheckModelId("");
+    setValidationResult(null);
+    setSubmitError("");
+  };
+
+  // Reset form and previous check/error state whenever the modal opens or variant changes,
+  // without wiping a custom Base URL when toggling apiType.
   useEffect(() => {
-    if (config.hasApiType) {
-      setFormData((prev) => ({ ...prev, baseUrl: config.defaultBaseUrl }));
-    } else if (isOpen) {
-      setValidationResult(null);
-      setCheckKey("");
-      setCheckModelId("");
+    if (isOpen) {
+      resetModalState();
     }
-  }, [config.hasApiType ? formData.apiType : isOpen]);
+  }, [isOpen, variant]);
+
+  const updateFormField = (patch) => {
+    if (submitError) setSubmitError("");
+    setFormData((prev) => ({ ...prev, ...patch }));
+  };
 
   const handleSubmit = async () => {
-    if (!formData.name.trim() || !formData.prefix.trim() || !formData.baseUrl.trim()) return;
+    const cleanName = formData.name.trim();
+    const cleanPrefix = formData.prefix.trim().replace(/^\/+|\/+$/g, "");
+    const cleanBaseUrl = formData.baseUrl.trim();
+    if (!cleanName || !cleanPrefix || !cleanBaseUrl) {
+      setSubmitError("Name, Prefix, and Base URL are required.");
+      return;
+    }
     setSubmitting(true);
+    setSubmitError("");
     try {
       const res = await fetch("/api/provider-nodes", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          name: formData.name,
-          prefix: formData.prefix,
+          name: cleanName,
+          prefix: cleanPrefix,
           ...(config.hasApiType ? { apiType: formData.apiType } : {}),
-          baseUrl: formData.baseUrl,
+          baseUrl: cleanBaseUrl,
           type: config.type,
           brand: variant || undefined,
           logo: formData.logo,
         }),
       });
-      const data = await res.json();
-      if (res.ok) {
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data?.node) {
         onCreated(data.node);
-        setFormData(initialFormData());
-        setCheckKey("");
-        setValidationResult(null);
+        resetModalState();
+      } else {
+        setSubmitError(data?.error || `Failed to create ${config.errorLabel} node (${res.status})`);
       }
     } catch (error) {
       console.log(`Error creating ${config.errorLabel} node:`, error);
+      setSubmitError(error?.message || `Network error while creating ${config.errorLabel} node`);
     } finally {
       setSubmitting(false);
     }
@@ -108,19 +127,25 @@ function AddCompatibleModal({ variant, isOpen, onClose, onCreated }) {
 
   const handleValidate = async () => {
     setValidating(true);
+    setValidationResult(null);
     try {
       const res = await fetch("/api/provider-nodes/validate", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          baseUrl: formData.baseUrl,
-          apiKey: checkKey,
+          baseUrl: formData.baseUrl.trim(),
+          apiKey: checkKey.trim(),
           type: config.type,
+          ...(config.hasApiType ? { apiType: formData.apiType } : {}),
           modelId: checkModelId.trim() || undefined,
         }),
       });
-      const data = await res.json();
-      setValidationResult(data);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setValidationResult({ valid: false, error: data?.error || `Validation failed (${res.status})` });
+      } else {
+        setValidationResult(data);
+      }
     } catch {
       setValidationResult({ valid: false, error: "Network error" });
     } finally {
@@ -135,7 +160,7 @@ function AddCompatibleModal({ variant, isOpen, onClose, onCreated }) {
       return (
         <>
           <Badge variant="success">Valid</Badge>
-          {method === "chat" && (
+          {method && (
             <span className="text-sm text-text-muted">(via inference test)</span>
           )}
         </>
@@ -154,19 +179,19 @@ function AddCompatibleModal({ variant, isOpen, onClose, onCreated }) {
       <div className="flex flex-col gap-4">
         <ProviderLogoField
           logo={formData.logo}
-          onChange={(next) => setFormData({ ...formData, logo: next })}
+          onChange={(next) => updateFormField({ logo: next })}
         />
         <Input
           label="Name"
           value={formData.name}
-          onChange={(e) => setFormData({ ...formData, name: e.target.value })}
+          onChange={(e) => updateFormField({ name: e.target.value })}
           placeholder={config.namePlaceholder}
           hint="A friendly label for this node"
         />
         <Input
           label="Prefix"
           value={formData.prefix}
-          onChange={(e) => setFormData({ ...formData, prefix: e.target.value })}
+          onChange={(e) => updateFormField({ prefix: e.target.value })}
           placeholder={config.prefixPlaceholder}
           hint="The provider prefix used in model IDs"
         />
@@ -175,13 +200,13 @@ function AddCompatibleModal({ variant, isOpen, onClose, onCreated }) {
             label="API Type"
             options={API_TYPE_OPTIONS}
             value={formData.apiType}
-            onChange={(e) => setFormData({ ...formData, apiType: e.target.value })}
+            onChange={(e) => updateFormField({ apiType: e.target.value })}
           />
         )}
         <Input
           label="Base URL"
           value={formData.baseUrl}
-          onChange={(e) => setFormData({ ...formData, baseUrl: e.target.value })}
+          onChange={(e) => updateFormField({ baseUrl: e.target.value })}
           placeholder={config.defaultBaseUrl}
           hint={config.baseUrlHint}
         />
@@ -209,6 +234,14 @@ function AddCompatibleModal({ variant, isOpen, onClose, onCreated }) {
           </Button>
           {renderValidationResult()}
         </div>
+        {submitError && (
+          <div
+            role="alert"
+            className="rounded-[10px] border border-red-500/30 bg-red-500/10 px-3 py-2 text-sm text-red-500"
+          >
+            {submitError}
+          </div>
+        )}
         <div className="flex flex-col gap-2 sm:flex-row">
           <Button
             onClick={handleSubmit}

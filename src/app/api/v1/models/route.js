@@ -6,7 +6,7 @@ import {
   isAnthropicCompatibleProvider,
   isOpenAICompatibleProvider,
 } from "@/shared/constants/providers";
-import { getProviderConnections, getCombos, getCustomModels, getModelAliases, getStudioModels, getSettings } from "@/lib/localDb";
+import { getProviderConnections, getProviderNodes, getCombos, getCustomModels, getModelAliases, getStudioModels, getSettings } from "@/lib/localDb";
 import { apiKeyGateFailure } from "@/sse/services/auth.js";
 import { isValidApiKey } from "@/sse/services/auth.js";
 import { getAllowedModelsOfKey, matchesAllowedModels } from "@/lib/db/repos/apiKeysRepo.js";
@@ -22,11 +22,13 @@ import { resolveCursorModels } from "open-sse/services/cursorModels.js";
 import { resolveZedModels } from "open-sse/shared/zedAuth.js";
 import { updateProviderCredentials } from "@/sse/services/tokenRefresh";
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
-import { getLiveCatalogSnapshot, requestLiveCatalogRefresh } from "@/lib/modelCatalog/liveCatalogs.js";
+import { getLiveCatalogSnapshot, getLiveCatalogVersion, requestLiveCatalogRefresh, startLiveCatalogRefresh } from "@/lib/modelCatalog/liveCatalogs.js";
 import { capabilitiesFromServiceKind, getCapabilitiesForModel, aggregateComboCapabilities } from "open-sse/providers/capabilities.js";
 import { resolveAgyTransport } from "open-sse/executors/agyCliExecutor.js";
 import { getThinkingLevels } from "open-sse/providers/thinkingLevels.js";
 import { fetchSuggestedModelsServer } from "@/app/api/providers/suggested-models/filters.js";
+
+export const dynamic = "force-dynamic";
 
 // Qoder shares one live resolver across intl (qoder) and CN (qoder-cn); the
 // credentials carry the provider id so qoderModels picks the right region's
@@ -276,9 +278,15 @@ function comboMatchesKinds(combo, kindFilter) {
 
 /** The caller's API key, from either header; empty when the request carries none. */
 function readCallerApiKey(request) {
- const auth = String(request?.headers?.get("authorization") || "");
- const bearer = auth.match(/^Bearer\s+(.+)$/i);
- return (bearer?.[1] || request?.headers?.get("x-api-key") || "").trim() || null;
+  const auth = String(request?.headers?.get("authorization") || "");
+  const bearer = auth.match(/^Bearer\s+(.+)$/i);
+  return (
+    bearer?.[1] ||
+    request?.headers?.get("x-api-key") ||
+    request?.headers?.get("x-goog-api-key") ||
+    request?.headers?.get("anthropic-api-key") ||
+    ""
+  ).trim() || null;
 }
 
 const modelsCache = new Map();
@@ -288,8 +296,9 @@ export function clearModelsCache() {
   modelsCache.clear();
 }
 
-// Pre-warm models cache in background immediately
+// Pre-warm models cache and start background live-catalog refresh
 if (typeof setTimeout === "function") {
+  startLiveCatalogRefresh();
   setTimeout(() => {
     buildModelsList([LLM_KIND], { skipDynamicFetch: true }).then((data) => {
       modelsCache.set("all_models_fast", { timestamp: Date.now(), data });
@@ -308,9 +317,9 @@ export async function buildModelsList(kindFilter, options = {}) {
  // When this header is present, the /v1/models request came from another
  // xrouter instance's fetchCompatibleModelIds — skip dynamic fetch to break
  // cross-instance recursive loops.
- const skipDynamicFetch = true;
+ const skipDynamicFetch = options.skipDynamicFetch === true;
 
- const cacheKey = `${(kindFilter || []).slice().sort().join(",")}:${skipDynamicFetch}`;
+ const cacheKey = `${(kindFilter || []).slice().sort().join(",")}:${skipDynamicFetch}:${getLiveCatalogVersion()}`;
  const cached = modelsCache.get(cacheKey);
  if (cached && Date.now() - cached.timestamp < CACHE_TTL_MS) {
    const dedupedModels = cached.data;
@@ -324,6 +333,16 @@ export async function buildModelsList(kindFilter, options = {}) {
   } catch (e) {
     console.log("Could not fetch providers, returning all models");
   }
+
+  const nodePrefixById = new Map();
+  try {
+    const nodes = await getProviderNodes();
+    for (const node of nodes) {
+      if (node?.id && typeof node?.prefix === "string" && node.prefix.trim()) {
+        nodePrefixById.set(node.id, node.prefix.trim());
+      }
+    }
+  } catch {}
 
   let combos = [];
   try {
@@ -393,6 +412,17 @@ export async function buildModelsList(kindFilter, options = {}) {
       isActive: true,
       providerSpecificData: { transport: "acp" },
     });
+  }
+
+  let liveCatalogs = new Map();
+  try {
+    const snapshot = await getLiveCatalogSnapshot(Array.from(activeConnectionByProvider.values()));
+    liveCatalogs = snapshot?.catalogs || new Map();
+    if (!skipDynamicFetch && snapshot?.missing?.length > 0) {
+      requestLiveCatalogRefresh(snapshot.missing);
+    }
+  } catch (e) {
+    console.log("Could not read live catalogs:", e?.message || e);
   }
 
   const models = [];
@@ -489,6 +519,7 @@ export async function buildModelsList(kindFilter, options = {}) {
       const staticAlias = PROVIDER_ID_TO_ALIAS[providerId] || providerId;
       const outputAlias = (
         conn?.providerSpecificData?.prefix
+        || nodePrefixById.get(providerId)
         || getProviderAlias(providerId)
         || staticAlias
       ).trim();
@@ -516,18 +547,19 @@ export async function buildModelsList(kindFilter, options = {}) {
           )
         : providerModels.map((model) => model.id);
 
-      if (isCompatibleProvider && rawModelIds.length === 0 && !skipDynamicFetch) {
-        // Do not make synchronous blocking HTTP fetches on /v1/models listing
-        rawModelIds = [];
-      }
-
-      // Config-driven live catalog override (e.g. Kiro returns dynamic
-      // -thinking/-agentic variants per account). On failure, fall back to
-      // whatever rawModelIds already holds.
-      const liveResolver = LIVE_MODEL_RESOLVERS[providerId];
-      if (liveResolver && !hasExplicitEnabledModels && !skipDynamicFetch) {
-        // Run in background if not already cached to keep /v1/models instant
-        // Static models serve immediately
+      // Apply background-cached live catalog (for live-resolver OAuth providers
+      // and OpenAI/Anthropic-compatible providers with no static registry).
+      const liveModels = !hasExplicitEnabledModels ? liveCatalogs.get(providerId) : null;
+      if (Array.isArray(liveModels) && liveModels.length > 0) {
+        rawModelIds = liveModels
+          .map((m) => m?.id)
+          .filter((id) => typeof id === "string" && id.trim() !== "");
+        liveModelKindById = new Map(
+          liveModels.filter((m) => m?.id).map((m) => [m.id, modelKind(m)])
+        );
+        liveCapabilitiesById = new Map(
+          liveModels.filter((m) => m?.id && m.capabilities).map((m) => [m.id, m.capabilities])
+        );
       }
 
       const modelIds = rawModelIds
@@ -692,7 +724,11 @@ export async function buildModelsList(kindFilter, options = {}) {
   // Free no-auth providers publish a live catalogue (OpenCode Free changes weekly);
   // the registry table above is curated, so merge in whatever upstream lists now.
   // dedupedModels below drops ids already present, keeping registry order first.
-  const liveFreeProviders = [];
+  const liveFreeProviders = skipDynamicFetch
+    ? []
+    : Object.entries(FREE_PROVIDERS).filter(
+        ([, p]) => p.noAuth && !p.hidden && p.modelsFetcher
+      );
   const liveFreeLists = await Promise.all(
     liveFreeProviders.map(async ([id, p]) => {
       const live = await fetchSuggestedModelsServer(p.modelsFetcher);

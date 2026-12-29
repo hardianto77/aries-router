@@ -2,31 +2,56 @@
 // Alias related brands; session-cache 404s so one miss never spams again.
 
 const ICON_ALIASES = {
-  mimocode: "xiaomi-mimo",
-  "gemini-web": "gemini",
-  "deepseek-web": "deepseek",
+  "xiaomi-mimo": "xiaomi-mimo",
   "opencode-zen": "opencode",
-  "opencode-v2": "opencode",
   "perplexity-agent": "perplexity",
   "gitlab-duo": "gitlab",
   "vercel-ai-gateway": "vercel",
   "ollama-search": "ollama",
-  // MiniMax Code rides the existing MiniMax brand mark
-  "minimax-code": "minimax",
-  "minimax-code-global": "minimax",
-  zcode: "glm",
-  jb: "jetbrains",
-  grazie: "jetbrains",
-  junie: "jetbrains",
+  "deepseek-web": "deepseek",
+  "gemini-web": "gemini",
+  "kimi-web": "kimi",
+  "chatgpt-web": "chatgpt-web",
+  chatgpt: "openai",
+  "claude-web": "claude-web",
+  "grok-web": "grok-web",
+  "copilot-web": "copilot-web",
+  "zai-web": "zai-web",
+  "yuanbao-web": "yuanbao-web",
+  "notion-web": "notion-web",
+  zcode: "zcode",
+  zc: "zcode",
+  "arena-ai": "arena-ai",
+  arena: "arena-ai",
+  lmsys: "arena-ai",
+  freepi: "freepi.svg",
+  fp: "freepi.svg",
+  "free-pi": "freepi.svg",
+  "kilo-free": "kilo-free.svg",
+  kf: "kilo-free.svg",
+  "kilocode-free": "kilo-free.svg",
+  jetbrains: "jetbrains.svg",
+  jb: "jetbrains.svg",
+  junie: "jetbrains.svg",
+  venice: "venice",
+  "venice-ai": "venice",
+  mimocode: "xiaomi-mimo",
+  "opencode-v2": "opencode",
+  grazie: "jetbrains.svg",
+  gptme: "openai",
+  gm: "openai",
+  "gpt-me": "openai",
+  adcode: "adcode.svg",
+  adc: "adcode.svg",
 };
 
 const TYPE_PREFIX_ALIASES = {
-  "openai-compatible-": "openai",
-  "anthropic-compatible-": "anthropic",
+  "openai-compatible-": "custom-openai.svg",
+  "anthropic-compatible-": "custom-anthropic.svg",
   "custom-embedding-": "selfhosted-embedding",
 };
 
-// Runtime only - first 404 remembers id for the whole session
+// Runtime only — first 404 remembers id for the whole session
 const failedIds = new Set();
 
 function normalizeId(providerId) {
@@ -50,10 +75,12 @@ export function resolveProviderIconId(providerId) {
   return aliased;
 }
 
-/** `/providers/{id}.png` or null when previously failed. */
+/** `/providers/{id}.png?v=0.5.155` or null when previously failed. */
 export function getProviderIconSrc(providerId) {
   const id = resolveProviderIconId(providerId);
-  return id ? `/providers/${id}.png` : null;
+  if (!id) return null;
+  if (id.endsWith(".svg")) return `/providers/${id}`;
+  return `/providers/${id}.png?v=0.5.155`;
 }
 
 /** Call from img onError so later mounts skip the request. */

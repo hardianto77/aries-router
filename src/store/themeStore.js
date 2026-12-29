@@ -70,5 +70,6 @@ export function applyTheme(theme) {
   root.classList.toggle("glass", id === "glass");
   root.classList.toggle("pop", id === "pop");
   root.classList.toggle("marine", id === "marine");
+  try { localStorage.setItem("aries-theme", id); } catch {}
 }
 export default useThemeStore;

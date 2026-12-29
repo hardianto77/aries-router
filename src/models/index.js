@@ -4,6 +4,7 @@ export {
   getProviderConnectionById,
   createProviderConnection,
   updateProviderConnection,
+  bulkUpdateConnectionProxies,
   deleteProviderConnection,
   getProviderNodes,
   getProviderNodeById,

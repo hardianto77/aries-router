@@ -4,10 +4,11 @@
 
 import { getGitHubUsage } from "./usage/github.js";
 import { getGeminiUsage, getAntigravityUsage } from "./usage/google.js";
+import { getGoogleAiPlanUsage } from "./usage/google-ai-plan.js";
 import { getClaudeUsage, consumeClaudeResetGrant } from "./usage/claude.js";
 import { getCodexUsage, consumeCodexRateLimitResetCredit, getCodexRateLimitResetCredits } from "./usage/codex.js";
 
-export { consumeCodexRateLimitResetCredit, getCodexRateLimitResetCredits, consumeClaudeResetGrant };
+export { getCodexUsage, consumeCodexRateLimitResetCredit, getCodexRateLimitResetCredits, consumeClaudeResetGrant };
 import { getKiroUsage } from "./usage/kiro.js";
 import { getMiniMaxUsage } from "./usage/minimax.js";
 import { getMiniMaxCodeUsage } from "./minimaxCodeUsage.js";
@@ -28,6 +29,9 @@ import { getCommandCodeUsage } from "./usage/commandcode.js";
 import { getNousUsage } from "./usage/nous.js";
 import { getFreePiUsage } from "./usage/freepi.js";
 import { getAwsQuickUsage } from "./usage/aws-quick.js";
+import { getJetBrainsUsage } from "./usage/jetbrains.js";
+import { getChatGptWebUsage } from "./usage/chatgpt-web.js";
+import { getAdcodeUsage } from "./usage/adcode.js";
 import {
   getIflowUsage,
   getOllamaUsage,
@@ -44,6 +48,7 @@ import {
 const USAGE_HANDLERS = {
   github: (c) => getGitHubUsage(c.accessToken, c.providerSpecificData, c.proxyOptions),
   "gemini-cli": (c) => getGeminiUsage(c.accessToken, c.providerDataWithProjectId, c.proxyOptions),
+  "google-ai-plan": (c) => getGoogleAiPlanUsage(c.accessToken, c.proxyOptions),
   antigravity: (c) => getAntigravityUsage(c.accessToken, c.providerSpecificData, c.proxyOptions),
   claude: (c) => getClaudeUsage(c.accessToken, c.proxyOptions, { force: c.force }),
   codex: (c) => getCodexUsage(c.accessToken, c.proxyOptions),
@@ -79,8 +84,9 @@ const USAGE_HANDLERS = {
   "codebuddy-intl": (c) => getCodeBuddyIntlUsage(c.accessToken, c.apiKey, c.providerSpecificData, c.proxyOptions),
   "grok-cli": (c) => getGrokCliUsage(c.accessToken, c.providerSpecificData, c.proxyOptions),
   kimi: (c) => getKimiUsage(c.accessToken, c.apiKey, c.proxyOptions, c.providerSpecificData),
-  "opencode-go": (c) => getOpenCodeGoUsage(c.apiKey, c.proxyOptions),
-  "opencode-zen": (c) => getOpenCodeZenUsage(c.apiKey, c.proxyOptions),
+  // OAuth (Console) connections carry the bearer on accessToken; API keys still win.
+  "opencode-go": (c) => getOpenCodeGoUsage(c.apiKey || c.accessToken, c.proxyOptions),
+  "opencode-zen": (c) => getOpenCodeZenUsage(c.apiKey || c.accessToken, c.proxyOptions),
   deepseek: (c) => getDeepseekUsage(c.apiKey, c.proxyOptions),
   groq: (c) => getGroqUsage(c.apiKey, c.proxyOptions),
   zed: (c) => getZedUsage(c.accessToken, c.providerSpecificData, c.proxyOptions),
@@ -88,9 +94,22 @@ const USAGE_HANDLERS = {
   commandcode: (c) => getCommandCodeUsage(c.apiKey, c.proxyOptions),
   cursor: (c) => getCursorUsage(c.accessToken, c.providerSpecificData, c.proxyOptions),
   nous: (c) => getNousUsage(c.accessToken || c.apiKey, c.proxyOptions, c),
-  freepi: (c) => getFreePiUsage(c.accessToken || c.apiKey, c.proxyOptions),
+  freepi: (c) => getFreePiUsage(c.accessToken || c.apiKey, c.proxyOptions, c),
   // accessToken is the Quick id_token; tenantUrl/wsHost/awsAccountId ride psd
   "aws-quick": (c) => getAwsQuickUsage(c.accessToken, c.providerSpecificData, c.proxyOptions),
+  jetbrains: (c) => getJetBrainsUsage(c, c.proxyOptions),
+  jb: (c) => getJetBrainsUsage(c, c.proxyOptions),
+  grazie: (c) => getJetBrainsUsage(c, c.proxyOptions),
+  junie: (c) => getJetBrainsUsage(c, c.proxyOptions),
+  "chatgpt-web": (c) => getChatGptWebUsage(c, c.proxyOptions),
+  cgw: (c) => getChatGptWebUsage(c, c.proxyOptions),
+  "chatgpt-cookie": (c) => getChatGptWebUsage(c, c.proxyOptions),
+  adcode: (c) => getAdcodeUsage(c, c.proxyOptions),
+  adc: (c) => getAdcodeUsage(c, c.proxyOptions),
+  // OpenAI publishes no quota endpoint for Sign in with ChatGPT third-party clients.
+  chatgpt: () => ({
+    message: "OpenAI exposes no quota API for Sign in with ChatGPT. Check plan usage at https://chatgpt.com/settings/usage.",
+  }),
 };
 
 // Qoder intl/CN share one usage path: PATs must be exchanged to a job token

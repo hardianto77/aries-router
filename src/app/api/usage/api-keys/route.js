@@ -46,6 +46,12 @@ export async function GET() {
   try {
     const ctx = await getSessionContext();
     const ownKey = ctx.apiKeyFilter;
+    const uaCache = globalThis.__ariesUsageApiKeysCache || (globalThis.__ariesUsageApiKeysCache = new Map());
+    const uaKey = ownKey || "__admin__";
+    const uaHit = uaCache.get(uaKey);
+    if (uaHit && Date.now() - uaHit.at < 15000) {
+      return NextResponse.json(uaHit.body, { headers: { "Cache-Control": "private, max-age=10" } });
+    }
     const allKeys = await getApiKeys();
     // Same visibility rule as the endpoint list: an API key session sees its own
     // key plus the keys it created, and never another branch's names, quotas or
@@ -243,11 +249,13 @@ export async function GET() {
 
     result.sort((a, b) => (b.lastUsed || "").localeCompare(a.lastUsed || "") || a.name.localeCompare(b.name));
 
-    return NextResponse.json({
+    const __uaBody = {
       keys: result,
       generatedAt: new Date().toISOString(),
       permissions: ctx.permissions,
-    }, { headers: { "Cache-Control": "no-store" } });
+    };
+    uaCache.set(uaKey, { at: Date.now(), body: __uaBody });
+    return NextResponse.json(__uaBody, { headers: { "Cache-Control": "private, max-age=10" } });
   } catch (error) {
     console.log("Error aggregating per-key usage:", error);
     return NextResponse.json({ error: error?.message || "Failed to load per-key usage" }, { status: 500 });

@@ -1,15 +1,26 @@
 import { NextResponse } from "next/server";
 import { getProxyPools, deleteProxyPools, getProviderConnections, updateProviderConnection, updateProxyPool } from "@/models";
-import { syncHarvestedToResidentialFiles, distributeHarvestedFairlyToProviders } from "@/lib/network/harvestCore.js";
-import { testProxyUrl } from "@/lib/network/proxyTest.js";
+import {
+  syncHarvestedToResidentialFiles,
+  probeProxyMultiPass,
+  lookupAsnBatch,
+  classifyAsnStrict,
+  tcpPrecheck,
+  isForbiddenProxyHost,
+  parseProxyParts,
+  PROBE_TIMEOUT_MS,
+  TCP_PRECHECK_TIMEOUT_MS,
+} from "@/lib/network/harvestCore.js";
+import { fetch as undiciFetch } from "undici";
+import { syncAllProvidersWithLivePools } from "@/lib/network/providerProxySync.js";
 
 export const dynamic = "force-dynamic";
+const PINNED_POOL_IDS = new Set(["warp-local-40000"]);
 
-// Global in-memory auto-scan daemon state
 if (!global._autoProxyScannerState) {
   global._autoProxyScannerState = {
     running: false,
-    intervalMinutes: 1, // default 1 minute
+    intervalMinutes: 15,
     timer: null,
     inCycle: false,
     lastRunAt: null,
@@ -41,40 +52,54 @@ export async function executeAutoScanCycle() {
 
     let deadCount = 0;
     const deadIds = [];
+    const liveCandidates = [];
 
-    // Test unbound proxies in parallel batches of 15
-    const BATCH_SIZE = 15;
+    const BATCH_SIZE = 16;
     for (let i = 0; i < pools.length; i += BATCH_SIZE) {
       if (!scannerState.running) break;
       const chunk = pools.slice(i, i + BATCH_SIZE);
       await Promise.all(
         chunk.map(async (pool) => {
-          // If bound to an active provider connection, don't auto-delete blindly
+          if (PINNED_POOL_IDS.has(pool.id)) return;
           const isBound = boundIds.has(pool.id);
+          const parsed = parseProxyParts(pool.proxyUrl);
+          if (!parsed || isForbiddenProxyHost(parsed.host)) {
+            if (!isBound) {
+              deadIds.push(pool.id);
+              deadCount += 1;
+            }
+            return;
+          }
 
           try {
-            const res = await testProxyUrl({
-              proxyUrl: pool.proxyUrl,
-              testUrl: "https://1.1.1.1/cdn-cgi/trace",
-              timeoutMs: 2500,
-            });
+            const tcp = await tcpPrecheck(parsed.proxyUrl, TCP_PRECHECK_TIMEOUT_MS);
+            const res = tcp.ok
+              ? await probeProxyMultiPass(parsed.proxyUrl, 2, PROBE_TIMEOUT_MS, { requireAllPasses: false, requireStaticEgress: false })
+              : { ok: false, reason: "TCP connect timeout/refused" };
 
             if (!res?.ok) {
-              if (!isBound) {
+              const prevFails = Number(pool.consecutiveFailures) || 0;
+              const nextFails = prevFails + 1;
+              const hardDead = res.authFailed || nextFails >= 2 || (!res.rateLimited && /TCP connect|ECONNREFUSED|ENOTFOUND|Invalid/i.test(String(res.reason || "")));
+              if (!isBound && hardDead) {
                 deadIds.push(pool.id);
                 deadCount += 1;
               } else {
-                await updateProxyPool(pool.id, { testStatus: "error" });
+                await updateProxyPool(pool.id, {
+                  isActive: false,
+                  testStatus: res.rateLimited ? "degraded" : "error",
+                  lastError: res.reason || "Probe failed",
+                  consecutiveFailures: nextFails,
+                  totalFailures: (Number(pool.totalFailures) || 0) + 1,
+                  consecutiveOk: 0,
+                  lastTestedAt: new Date().toISOString(),
+                });
               }
             } else {
-              await updateProxyPool(pool.id, {
-                testStatus: "ok",
-                testLatency: res.latencyMs || null,
-                lastTestedAt: new Date().toISOString(),
-              });
+              liveCandidates.push({ pool, res });
             }
           } catch {
-            if (!isBound) {
+            if (!isBound && (Number(pool.consecutiveFailures) || 0) >= 1) {
               deadIds.push(pool.id);
               deadCount += 1;
             }
@@ -83,20 +108,48 @@ export async function executeAutoScanCycle() {
       );
     }
 
+    const ips = Array.from(new Set(liveCandidates.flatMap((x) => [x.res.ingressIp, x.res.egressIp]).filter(Boolean)));
+    const asnMap = ips.length ? await lookupAsnBatch(ips).catch(() => ({})) : {};
+    const nowIso = new Date().toISOString();
+
+    for (const { pool, res } of liveCandidates) {
+      const egInfo = res.egressIp ? (asnMap[res.egressIp] || {}) : {};
+      const egV = classifyAsnStrict(egInfo, { strictNoProxyFlag: pool.strictProxy === true || pool.isResidential === true });
+      const nextOk = (Number(pool.consecutiveOk) || 0) + 1;
+      await updateProxyPool(pool.id, {
+        isActive: true,
+        testStatus: "active",
+        lastError: null,
+        latencyMs: res.latencyMs || null,
+        jitterMs: res.jitterMs ?? null,
+        ingressIp: res.ingressIp || pool.ingressIp || null,
+        egressIp: res.egressIp || pool.egressIp || null,
+        loc: res.loc || egInfo.countryCode || pool.loc || null,
+        countryCode: egInfo.countryCode || pool.countryCode || null,
+        isp: egInfo.isp ? String(egInfo.isp).slice(0, 48) : (pool.isp || null),
+        asn: egInfo.as || pool.asn || null,
+        networkClass: egV.networkClass !== "unverified" ? egV.networkClass : (pool.networkClass || "unverified"),
+        ipType: egV.ipType !== "unverified" ? egV.ipType : (pool.ipType || "unverified"),
+        isResidential: egV.ipType !== "unverified" ? egV.isResidential : Boolean(pool.isResidential),
+        consecutiveOk: nextOk,
+        consecutiveFailures: 0,
+        lastTestedAt: nowIso,
+      }).catch(() => {});
+    }
+
     if (deadIds.length > 0) {
       await deleteProxyPools(deadIds);
-      const remaining = await getProxyPools().catch(() => []);
-      syncHarvestedToResidentialFiles(remaining);
-      await distributeHarvestedFairlyToProviders({
-        getProxyPools,
-        getProviderConnections,
-        updateProviderConnection,
-      }).catch(() => {});
+    }
+    const remaining = await getProxyPools().catch(() => []);
+    syncHarvestedToResidentialFiles(remaining);
+    await undiciFetch("http://127.0.0.1:20189/reload", { method: "POST", body: "{}", signal: AbortSignal.timeout(2000) }).catch(() => {});
+    if (deadIds.length > 0) {
+      await syncAllProvidersWithLivePools({ verifyLive: false }).catch(() => {});
     }
 
     scannerState.lastScanned = pools.length;
     scannerState.lastPruned = deadCount;
-    scannerState.lastMessage = `Scan complete: Checked ${pools.length} proxies, auto-deleted ${deadCount} dead.`;
+    scannerState.lastMessage = `Scan complete: Checked ${pools.length} proxies (${liveCandidates.length} live), auto-deleted ${deadCount} dead.`;
   } catch (err) {
     scannerState.lastMessage = `Scan error: ${err.message}`;
   } finally {
@@ -116,13 +169,10 @@ function scheduleScanner() {
         executeAutoScanCycle();
       }
     }, ms);
+    if (typeof scannerState.timer.unref === "function") scannerState.timer.unref();
   }
 }
 
-/**
- * GET /api/proxy-pools/auto-scan
- * Get status of background auto-scan & prune worker
- */
 export async function GET() {
   return NextResponse.json({
     running: scannerState.running,
@@ -134,16 +184,12 @@ export async function GET() {
   });
 }
 
-/**
- * POST /api/proxy-pools/auto-scan
- * Configure, start, or stop auto-scan daemon
- */
 export async function POST(request) {
   try {
     let body = {};
     try { body = await request.json(); } catch {}
 
-    const { action, interval = 1 } = body;
+    const { action, interval = 15 } = body;
 
     if (action === "stop") {
       scannerState.running = false;
@@ -155,13 +201,12 @@ export async function POST(request) {
       return NextResponse.json({ success: true, running: false, message: scannerState.lastMessage });
     }
 
-    const numericInterval = Math.max(1, Math.min(Number(interval) || 1, 1440));
+    const numericInterval = Math.max(1, Math.min(Number(interval) || 15, 1440));
     scannerState.intervalMinutes = numericInterval;
     scannerState.running = true;
 
     scheduleScanner();
 
-    // Trigger first cycle asynchronously in background without blocking response
     setTimeout(() => {
       executeAutoScanCycle().catch((err) => {
         console.error("executeAutoScanCycle error:", err);

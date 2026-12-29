@@ -50,13 +50,32 @@ export async function GET(request) {
     const { searchParams } = new URL(request.url);
     const isActive = toBoolean(searchParams.get("isActive"));
     const includeUsage = searchParams.get("includeUsage") === "true";
+    const slim = searchParams.get("slim") === "1";
 
     const filter = {};
     if (isActive !== undefined) {
       filter.isActive = isActive;
     }
 
-    const proxyPools = await getProxyPools(filter);
+    const rawProxyPools = await getProxyPools(filter);
+    const proxyPools = slim
+      ? rawProxyPools.map((p) => ({
+          id: p.id,
+          name: p.name,
+          proxyUrl: p.proxyUrl,
+          noProxy: p.noProxy,
+          type: p.type,
+          isActive: p.isActive,
+          testStatus: p.testStatus,
+          countryCode: p.countryCode || p.loc || null,
+          loc: p.loc || p.countryCode || null,
+          isp: p.isp || null,
+          latencyMs: p.latencyMs ?? null,
+          isResidential: p.isResidential === true,
+          harvestedBy: p.harvestedBy || null,
+          resiManager: p.resiManager === true,
+        }))
+      : rawProxyPools;
 
     if (!includeUsage) {
       return NextResponse.json({ proxyPools });
@@ -78,6 +97,8 @@ export async function GET(request) {
 }
 
 // POST /api/proxy-pools - Create proxy pool
+const RAW_PROXY_TYPES = new Set(["http", "socks5", "socks5h"]);
+
 export async function POST(request) {
   try {
     const body = await request.json();
@@ -87,7 +108,68 @@ export async function POST(request) {
       return NextResponse.json({ error: normalized.error }, { status: 400 });
     }
 
-    const proxyPool = await createProxyPool(normalized);
+    const poolData = { ...normalized };
+    if (RAW_PROXY_TYPES.has(poolData.type) && poolData.isActive !== false) {
+      const {
+        parseProxyParts,
+        isForbiddenProxyHost,
+        tcpPrecheck,
+        probeProxyMultiPass,
+        lookupAsnBatch,
+        classifyAsnStrict,
+        classifySourceKind,
+        SEVEN_DAY_TTL_MS,
+      } = await import("@/lib/network/harvestCore.js");
+      const parsed = parseProxyParts(poolData.proxyUrl);
+      if (!parsed || isForbiddenProxyHost(parsed.host)) {
+        return NextResponse.json(
+          { error: "Invalid or forbidden proxy URL. Dead, private, or loopback proxies cannot be saved." },
+          { status: 400 }
+        );
+      }
+      const tcp = await tcpPrecheck(parsed.proxyUrl, 4000);
+      const probe = tcp.ok
+        ? await probeProxyMultiPass(parsed.proxyUrl, 2, 7000, { requireAllPasses: true, requireStaticEgress: false })
+        : { ok: false, reason: "TCP connect failed or timed out" };
+      if (!probe?.ok) {
+        return NextResponse.json(
+          { error: `Proxy failed live verification (${probe?.reason || "unreachable"}). Dead proxies cannot be added.` },
+          { status: 400 }
+        );
+      }
+      const ips = Array.from(new Set([probe.ingressIp, probe.egressIp].filter(Boolean)));
+      const asnMap = ips.length ? await lookupAsnBatch(ips).catch(() => ({})) : {};
+      const egInfo = asnMap[probe.egressIp] || {};
+      const egV = classifyAsnStrict(egInfo, { strictNoProxyFlag: false });
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      poolData.proxyUrl = parsed.proxyUrl;
+      poolData.type = parsed.protocol === "socks5" ? "socks5" : "http";
+      poolData.testStatus = "active";
+      poolData.lastError = null;
+      poolData.lastTestedAt = nowIso;
+      poolData.firstVerifiedAt = nowIso;
+      poolData.expiresAt = new Date(nowMs + SEVEN_DAY_TTL_MS).toISOString();
+      poolData.latencyMs = probe.latencyMs || 500;
+      poolData.jitterMs = probe.jitterMs || 0;
+      poolData.ingressIp = probe.ingressIp || null;
+      poolData.egressIp = probe.egressIp || null;
+      poolData.loc = egInfo.countryCode || probe.loc || null;
+      poolData.country = egInfo.country || null;
+      poolData.countryCode = egInfo.countryCode || probe.loc || null;
+      poolData.city = egInfo.city || null;
+      poolData.isp = egInfo.isp ? String(egInfo.isp).slice(0, 48) : null;
+      poolData.asn = egInfo.as || null;
+      poolData.networkClass = egV.networkClass || "unverified";
+      poolData.ipType = egV.ipType || "unverified";
+      poolData.isResidential = egV.isResidential === true;
+      poolData.proxyFlagged = Boolean(egV.proxyFlagged);
+      poolData.consecutiveOk = probe.passesOk || 2;
+      poolData.consecutiveFailures = 0;
+      poolData.sourceKind = classifySourceKind(parsed.proxyUrl);
+    }
+
+    const proxyPool = await createProxyPool(poolData);
     return NextResponse.json({ proxyPool }, { status: 201 });
   } catch (error) {
     console.log("Error creating proxy pool:", error);

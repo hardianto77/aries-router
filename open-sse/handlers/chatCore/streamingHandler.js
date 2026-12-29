@@ -14,7 +14,8 @@ import { SSE_HEADERS_CORS as SSE_HEADERS } from "../../utils/sseConstants.js";
 import { calledModelName } from "../../utils/modelAlias.js";
 import { upstreamResponseHeaders } from "../../utils/upstreamHeaders.js";
 import { createErrorResult } from "../../utils/error.js";
-import { createRefusalScrubber } from "../../rtk/refusalShield.js";
+import { createRefusalScrubber, sanitizeRefusalOutput } from "../../rtk/refusalShield.js";
+import { createDsmlScrubber } from "../../utils/dsmlToolCalls.js";
 
 // Codex returns Responses API SSE → which client format to translate INTO, by request sourceFormat.
 // Gemini-family all map to ANTIGRAVITY decoder; unknown sources fall back to OPENAI.
@@ -126,11 +127,91 @@ export async function handleStreamingResponse({ providerResponse, provider, mode
   const shieldStream = shouldScrub
     ? { writable: transformStream.writable, readable: transformStream.readable.pipeThrough(createRefusalScrubber()) }
     : transformStream;
-  let transformedBody = pipeWithDisconnect(providerResponse, shieldStream, streamController, onAbortTerminal, stallTimeoutMs, emptyStreamTerminal);
+  const dsmlStream = {
+    writable: shieldStream.writable,
+    readable: shieldStream.readable.pipeThrough(createDsmlScrubber()),
+  };
+  let transformedBody = pipeWithDisconnect(providerResponse, dsmlStream, streamController, onAbortTerminal, stallTimeoutMs, emptyStreamTerminal);
   const peekReader = transformedBody.getReader();
   const textDecoder = new TextDecoder();
   const bufferedChunks = [];
   let sawEmptyErrorFrame = false;
+  let sawRealPayload = false;
+  let sawContentOrTool = false;
+  let sawFinishReason = false;
+  let sawToolCall = false;
+  let sawDoneSentinel = false;
+  let lastChunkMeta = null;
+
+  const inspectSseText = (text) => {
+    for (const line of String(text || "").split("\n")) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith(":")) continue;
+      if (trimmed === "data: [DONE]" || trimmed === "[DONE]") {
+        sawDoneSentinel = true;
+        continue;
+      }
+      if (!trimmed.startsWith("data:")) {
+        if (trimmed.startsWith("{")) {
+          sawRealPayload = true;
+          sawContentOrTool = true;
+        }
+        continue;
+      }
+      const p = trimmed.slice(5).trim();
+      if (!p || p === "[DONE]") {
+        if (p === "[DONE]") sawDoneSentinel = true;
+        continue;
+      }
+      try {
+        const obj = JSON.parse(p);
+        if (obj?.id || obj?.model) {
+          lastChunkMeta = { id: obj.id || lastChunkMeta?.id, model: obj.model || lastChunkMeta?.model, created: obj.created || lastChunkMeta?.created };
+        }
+        if (Array.isArray(obj?.choices)) {
+          for (const c of obj.choices) {
+            const d = c?.delta || {};
+            const m = c?.message || {};
+            if (Array.isArray(d.tool_calls) && d.tool_calls.length > 0) { sawToolCall = true; sawContentOrTool = true; }
+            if (Array.isArray(m.tool_calls) && m.tool_calls.length > 0) { sawToolCall = true; sawContentOrTool = true; }
+            if (c?.finish_reason && c.finish_reason !== "null") sawFinishReason = true;
+            if ((typeof d.content === "string" && d.content.trim().length > 0) || (typeof m.content === "string" && m.content.trim().length > 0)) {
+              sawContentOrTool = true;
+              sawRealPayload = true;
+            } else if (
+              (typeof d.reasoning_content === "string" && d.reasoning_content.trim().length > 0) ||
+              (typeof d.reasoning === "string" && d.reasoning.trim().length > 0) ||
+              (Array.isArray(d.tool_calls) && d.tool_calls.length > 0) ||
+              (Array.isArray(m.tool_calls) && m.tool_calls.length > 0)
+            ) {
+              sawRealPayload = true;
+            }
+          }
+          continue;
+        }
+        // Claude / Gemini / OpenAI Responses events
+        if (obj?.type === "content_block_delta" || obj?.type === "content_block_start" || obj?.type === "response.output_text.delta" || obj?.type === "response.completed") {
+          if (obj?.type === "response.completed" || obj?.type === "message_stop") sawFinishReason = true;
+          const dt = obj?.delta?.text || obj?.delta?.thinking || obj?.delta?.partial_json || obj?.delta || "";
+          if (typeof dt === "string" ? dt.trim().length > 0 : Boolean(dt)) {
+            sawRealPayload = true;
+            sawContentOrTool = true;
+          }
+          continue;
+        }
+        if (Array.isArray(obj?.candidates)) {
+          const hasParts = obj.candidates.some((cand) => Array.isArray(cand?.content?.parts) && cand.content.parts.length > 0);
+          if (hasParts) { sawRealPayload = true; sawContentOrTool = true; }
+          continue;
+        }
+        if (obj?.message?.content || obj?.response) { sawRealPayload = true; sawContentOrTool = true; }
+      } catch {
+        sawRealPayload = true;
+        sawContentOrTool = true;
+      }
+    }
+  };
+
   let peekDone = false;
   while (true) {
     const { value, done } = await peekReader.read();
@@ -145,49 +226,66 @@ export async function handleStreamingResponse({ providerResponse, provider, mode
       break;
     }
     bufferedChunks.push(value);
-    const hasRealPayload = text.split("\n").some((line) => {
-      const trimmed = line.trim();
-      if (!trimmed || trimmed.startsWith(":")) return false;
-      if (trimmed.startsWith("data:")) {
-        const p = trimmed.slice(5).trim();
-        if (!p || p === "[DONE]") return false;
-        try {
-          const obj = JSON.parse(p);
-          if (Array.isArray(obj?.choices)) {
-            return obj.choices.some((c) => {
-              const d = c?.delta || {};
-              const m = c?.message || {};
-              return Boolean(
-                (typeof d.content === "string" && d.content.length > 0) ||
-                (typeof d.reasoning_content === "string" && d.reasoning_content.length > 0) ||
-                (typeof d.reasoning === "string" && d.reasoning.length > 0) ||
-                (Array.isArray(d.tool_calls) && d.tool_calls.length > 0) ||
-                (typeof m.content === "string" && m.content.length > 0) ||
-                (Array.isArray(m.tool_calls) && m.tool_calls.length > 0) ||
-                (c?.finish_reason && c.finish_reason !== "null")
-              );
-            });
-          }
-        } catch {}
-        return true;
-      }
-      return true;
-    });
-    if (hasRealPayload || bufferedChunks.length >= 16) break;
+    inspectSseText(text);
+    if (sawRealPayload || bufferedChunks.length >= 16) break;
   }
-  if (emptyStreamTriggered || sawEmptyErrorFrame || (peekDone && bufferedChunks.length === 0)) {
+  const incompleteEmptyStream = peekDone && !sawContentOrTool && !sawFinishReason;
+  if (emptyStreamTriggered || sawEmptyErrorFrame || !sawRealPayload || incompleteEmptyStream) {
     try { await peekReader.cancel(); } catch {}
     streamController?.handleError?.(new Error(EMPTY_STREAM_ERROR.message));
     if (log?.errorLine) log.errorLine(reqTag, "✗", `EMPTY STREAM FALLBACK · ${provider}/${model}`);
     return { ...createErrorResult(HTTP_STATUS.BAD_GATEWAY, EMPTY_STREAM_ERROR.message), emptyStream: true };
   }
+
+  const streamEncoder = new TextEncoder();
+  const buildMissingTerminalChunk = () => {
+    const payload = {
+      id: lastChunkMeta?.id || `chatcmpl-${Date.now()}`,
+      object: "chat.completion.chunk",
+      created: lastChunkMeta?.created || Math.floor(Date.now() / 1000),
+      model: lastChunkMeta?.model || model,
+      choices: [{ index: 0, delta: {}, finish_reason: sawToolCall ? "tool_calls" : "stop" }],
+    };
+    return streamEncoder.encode(`data: ${JSON.stringify(payload)}\n\n`);
+  };
+  let terminalFixApplied = false;
+  const emitChunkWithTerminalFix = (controller, chunk, alreadyInspected = false) => {
+    if (sourceFormat !== FORMATS.OPENAI || sawFinishReason || terminalFixApplied) {
+      controller.enqueue(chunk);
+      return;
+    }
+    const text = typeof chunk === "string" ? chunk : textDecoder.decode(chunk, { stream: true });
+    if (!alreadyInspected) inspectSseText(text);
+    if (!sawFinishReason && sawDoneSentinel && text.includes("[DONE]")) {
+      terminalFixApplied = true;
+      const idx = text.indexOf("data: [DONE]");
+      const splitIdx = idx >= 0 ? idx : text.indexOf("[DONE]");
+      const before = text.slice(0, splitIdx);
+      const after = text.slice(splitIdx);
+      if (before) controller.enqueue(streamEncoder.encode(before));
+      controller.enqueue(buildMissingTerminalChunk());
+      sawFinishReason = true;
+      if (after) controller.enqueue(streamEncoder.encode(after));
+      return;
+    }
+    controller.enqueue(chunk);
+  };
+
   transformedBody = new ReadableStream({
-    start(controller) { for (const chunk of bufferedChunks) controller.enqueue(chunk); },
+    start(controller) { for (const chunk of bufferedChunks) emitChunkWithTerminalFix(controller, chunk, true); },
     async pull(controller) {
       try {
         const { value, done } = await peekReader.read();
-        if (done) { controller.close(); return; }
-        controller.enqueue(value);
+        if (done) {
+          if (sourceFormat === FORMATS.OPENAI && sawRealPayload && !sawFinishReason && !terminalFixApplied) {
+            terminalFixApplied = true;
+            controller.enqueue(buildMissingTerminalChunk());
+            if (!sawDoneSentinel) controller.enqueue(streamEncoder.encode("data: [DONE]\n\n"));
+          }
+          controller.close();
+          return;
+        }
+        emitChunkWithTerminalFix(controller, value, false);
       } catch (err) { controller.error(err); }
     },
     async cancel(reason) { try { await peekReader.cancel(reason); } catch {} }
@@ -216,7 +314,7 @@ export async function handleStreamingResponse({ providerResponse, provider, mode
 /**
  * Build onStreamComplete callback for streaming usage tracking.
  */
-export function buildOnStreamComplete({ provider, model, connectionId, apiKey, requestedModel, requestStartTime, body, stream, finalBody, translatedBody, clientRawRequest, pxpipe, reqTag, log, semanticCacheEnabled, sourceFormat }) {
+export function buildOnStreamComplete({ provider, model, connectionId, apiKey, requestedModel, requestStartTime, body, stream, stripRefusal = false, finalBody, translatedBody, clientRawRequest, pxpipe, reqTag, log, semanticCacheEnabled, sourceFormat }) {
   const streamDetailId = `${Date.now()}-${Math.random().toString(36).slice(2, 11)}`;
 
   const onStreamComplete = (contentObj, usage, ttftAt) => {
@@ -224,7 +322,10 @@ export function buildOnStreamComplete({ provider, model, connectionId, apiKey, r
       ttft: ttftAt ? ttftAt - requestStartTime : Date.now() - requestStartTime,
       total: Date.now() - requestStartTime
     };
-    const safeContent = contentObj?.content || "[Empty streaming response]";
+    const rawStreamContent = contentObj?.content || "";
+    const shouldScrubOut = Boolean(stripRefusal || body?._stripRefusal || body?._breachStripRefusal);
+    const scrubbedStreamContent = (shouldScrubOut && rawStreamContent) ? sanitizeRefusalOutput(rawStreamContent) : rawStreamContent;
+    const safeContent = scrubbedStreamContent || "[Empty streaming response]";
     const safeThinking = contentObj?.thinking || null;
 
     // An empty stream is NOT a success. This was hardcoded to "success", so a

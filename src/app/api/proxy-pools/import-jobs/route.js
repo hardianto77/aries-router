@@ -31,7 +31,7 @@ export async function POST(request) {
     const e = entries[i] || {};
     const name = typeof e.name === "string" ? e.name.trim() : "";
     const proxyUrl = typeof e.proxyUrl === "string" ? e.proxyUrl.trim() : "";
-    if (!name || !/^https?:\/\//i.test(proxyUrl)) {
+    if (!name || !/^(https?|socks5h?):\/\//i.test(proxyUrl)) {
       errors.push(`Entry ${i + 1}: missing name or http(s) proxyUrl`);
       continue;
     }

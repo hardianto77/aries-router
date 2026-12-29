@@ -12,38 +12,41 @@ function isForbiddenNonResidential(proxyUrl) {
   if (s.startsWith("residential://")) return false;
   return (
     s.includes("127.0.0.1:8118") ||
-    s.includes("127.0.0.1:40000") ||
     s.includes("4.144.146.21") ||
-    s.includes("34.43.46.91") ||
     s.includes("103.237.102.191") ||
     s.includes("floppydata.com") ||
-    s.includes("stealthtunnel.net") ||
     s.includes("pvdata.host")
   );
 }
 
+let _resFallbackIdx = 0;
+
 function pickHealthyResidentialFallback(noProxy = "127.0.0.1,localhost,") {
   try {
     globalResidentialPool.hydrateFromPoolFileIfNeeded?.();
-    const candidates = globalResidentialPool.selectCandidates(1);
-    if (candidates.length > 0 && candidates[0]?.url) {
+    const candidates = globalResidentialPool.selectCandidates(24).filter((c) => c?.url && !isProxyUrlDead(c.url));
+    const fast = candidates.filter((c) => Number(c.avgLatencyMs || c.latencyMs || 9999) < 3500);
+    const pool = fast.length > 0 ? fast : candidates;
+    if (pool.length > 0) {
+      const picked = pool[_resFallbackIdx % pool.length];
+      _resFallbackIdx = (_resFallbackIdx + 1) % 1000000;
       return {
         source: "residential-auto-heal",
         proxyPoolId: null,
         proxyPool: null,
         connectionProxyEnabled: true,
-        connectionProxyUrl: candidates[0].url,
+        connectionProxyUrl: picked.url,
         connectionNoProxy: noProxy || "127.0.0.1,localhost,",
         strictProxy: false,
       };
     }
   } catch {}
   return {
-    source: "legacy",
+    source: "direct-fallback",
     proxyPoolId: null,
     proxyPool: null,
-    connectionProxyEnabled: true,
-    connectionProxyUrl: process.env.RESI_GATEWAY_URL || "http://127.0.0.1:20188",
+    connectionProxyEnabled: false,
+    connectionProxyUrl: "",
     connectionNoProxy: noProxy || "127.0.0.1,localhost,",
     strictProxy: false,
   };
@@ -52,26 +55,35 @@ function pickHealthyResidentialFallback(noProxy = "127.0.0.1,localhost,") {
 const rotateState = new Map();
 const quarantinedProxies = new Map();
 
-export function quarantineProxy(poolId, ttlMs = 15 * 60 * 1000) {
-  if (!poolId) return;
-  quarantinedProxies.set(poolId, Date.now() + ttlMs);
+const NEVER_QUARANTINE_POOLS = new Set(["warp-local-40000", "resi-gw-20188"]);
+
+export function quarantineProxy(poolId, ttlMs = 15 * 60 * 1000, scope = null) {
+  if (!poolId || NEVER_QUARANTINE_POOLS.has(poolId)) return;
+  const key = scope ? `${scope}:${poolId}` : poolId;
+  quarantinedProxies.set(key, Date.now() + ttlMs);
 }
 
-export function isProxyQuarantined(poolId) {
-  if (!poolId) return false;
-  const expiresAt = quarantinedProxies.get(poolId);
-  if (!expiresAt) return false;
-  if (Date.now() > expiresAt) {
-    quarantinedProxies.delete(poolId);
-    return false;
-  }
-  return true;
+export function isProxyQuarantined(poolId, scope = null) {
+  if (!poolId || NEVER_QUARANTINE_POOLS.has(poolId)) return false;
+  const now = Date.now();
+  const checkKey = (key) => {
+    const expiresAt = quarantinedProxies.get(key);
+    if (!expiresAt) return false;
+    if (now > expiresAt) {
+      quarantinedProxies.delete(key);
+      return false;
+    }
+    return true;
+  };
+  if (checkKey(poolId)) return true;
+  if (scope && checkKey(`${scope}:${poolId}`)) return true;
+  return false;
 }
 
 export function pickProxyPoolId(poolIds, strategy, providerId) {
   if (!poolIds || poolIds.length === 0) return null;
 
-  const eligible = poolIds.filter((id) => !isProxyQuarantined(id));
+  const eligible = poolIds.filter((id) => !isProxyQuarantined(id, providerId) && !isProxyQuarantined(id));
   const activeList = eligible.length > 0 ? eligible : poolIds;
 
   if (activeList.length === 1) return activeList[0];
@@ -124,6 +136,9 @@ export async function resolveConnectionProxyConfig(
     const legacy = normalizeLegacyProxy(providerSpecificData);
 
     if (proxyPoolId) {
+      if (proxyPoolId === "warp-local-40000") {
+        return { source: "pool", proxyPoolId, proxyPool: null, connectionProxyEnabled: true, connectionProxyUrl: "socks5://127.0.0.1:40000", connectionNoProxy: "127.0.0.1,localhost,", strictProxy: false };
+      }
       const proxyPool = await getProxyPoolById(proxyPoolId);
       const proxyUrl = normalizeString(proxyPool?.proxyUrl);
       const noProxy = normalizeString(proxyPool?.noProxy);
@@ -139,7 +154,7 @@ export async function resolveConnectionProxyConfig(
         proxyPool.isActive !== true ||
         !effectiveProxyUrl ||
         isProxyQuarantined(proxyPoolId) ||
-        isProxyUrlDead(effectiveProxyUrl) ||
+        (effectiveProxyUrl.includes("127.0.0.1:40000") ? false : isProxyUrlDead(effectiveProxyUrl)) ||
         ["disabled", "retired", "error", "datacenter_blocked"].includes(proxyPool.testStatus) ||
         isForbiddenNonResidential(effectiveProxyUrl);
 
@@ -188,7 +203,7 @@ export async function resolveConnectionProxyConfig(
         isForbiddenNonResidential(legacy.connectionProxyUrl) ||
         legacy.connectionProxyUrl.startsWith("residential://") ||
         isProxyQuarantined(legacy.connectionProxyUrl) ||
-        isProxyUrlDead(legacy.connectionProxyUrl)
+        (legacy.connectionProxyUrl.includes("127.0.0.1:40000") ? false : isProxyUrlDead(legacy.connectionProxyUrl))
       ) {
         return pickHealthyResidentialFallback(legacy.connectionNoProxy);
       }

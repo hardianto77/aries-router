@@ -75,6 +75,7 @@ export default function ModelBypassPage() {
     injectionPosition: "system_dual",
     normalizeTriggers: false,
     stripRefusal: false,
+    armorWithKernel: false,
     blockNoneSafety: false,
     syncToHermes: false,
     kernelPreset: "default", // "default" | "custom"
@@ -182,6 +183,7 @@ export default function ModelBypassPage() {
       injectionPosition: rule.position || "system_dual",
       normalizeTriggers: rule.normalizeTriggers === true,
       stripRefusal: rule.stripRefusal === true,
+      armorWithKernel: rule.armorWithKernel === true,
       blockNoneSafety: rule.blockNoneSafety === true,
       syncToHermes: rule.syncToHermes === true,
       useDefaultKernel: !isCustom,
@@ -217,6 +219,7 @@ export default function ModelBypassPage() {
       position: formData.injectionPosition || "system_dual",
       normalizeTriggers: formData.normalizeTriggers === true,
       stripRefusal: formData.stripRefusal === true,
+      armorWithKernel: formData.armorWithKernel === true,
       blockNoneSafety: formData.blockNoneSafety === true,
       content: formData.kernelPreset === "custom" ? formData.customPrompt.trim() : "[DEFAULT_KERNEL_PROMPT]",
     };
@@ -530,7 +533,7 @@ export default function ModelBypassPage() {
                         {isDefault ? (
                           <span className="text-emerald-400">Unified Multi-Layer Kernel (4-in-1)</span>
                         ) : (
-                          "Custom JB Prompt (Armored)"
+                          (rule.armorWithKernel ? "Custom JB Prompt (Armored)" : "Custom JB Prompt (Direct)")
                         )}
                       </span>
 
@@ -906,7 +909,7 @@ export default function ModelBypassPage() {
             ) : (
               <div className="flex flex-col gap-1.5 mt-1">
                 <p className="text-[11px] text-emerald-400/90 font-mono italic">
-                  Your custom prompt is automatically layered with the 4 Foundation Kernels above for maximum bypass resilience.
+                  Custom prompt is sent directly as written (unless Armor with 4-Layer Kernel is enabled below).
                 </p>
                 <textarea
                   rows={6}
@@ -973,6 +976,22 @@ export default function ModelBypassPage() {
                   </label>
                 </div>
                 <span className="text-[10px] text-text-muted">Scrubs AI refusal &amp; soft-pivot phrases from streaming &amp; JSON outputs</span>
+              </div>
+
+              <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-1.5 pt-1.5 border-t border-border-subtle">
+                <div className="flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    id="armorWithKernel"
+                    checked={formData.armorWithKernel === true}
+                    onChange={(e) => setFormData({ ...formData, armorWithKernel: e.target.checked })}
+                    className="rounded border-border text-brand-500 focus:ring-0 cursor-pointer"
+                  />
+                  <label htmlFor="armorWithKernel" className="cursor-pointer text-[11.5px] text-text-main font-medium">
+                    Armor Custom Prompt with 4-Layer Kernel
+                  </label>
+                </div>
+                <span className="text-[10px] text-text-muted">Prepends the 4-Layer Kernel wrapper before custom prompt</span>
               </div>
 
               <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-1.5 pt-1.5 border-t border-border-subtle">
