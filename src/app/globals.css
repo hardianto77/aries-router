@@ -1025,6 +1025,7 @@ html input,
 html select,
 html textarea {
   font-family: var(--font-sans);
+  text-shadow: none;
 }
 html code,
 html pre,
@@ -1032,6 +1033,7 @@ html kbd,
 html samp,
 html .font-mono {
   font-family: var(--font-mono) !important;
+  text-shadow: none;
 }
 .dark.marine .bg-bg { background-color: #02141f; }
 .dark.marine .bg-bg-alt { background-color: #031824; }

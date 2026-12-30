@@ -394,7 +394,7 @@ function ArenaContent() {
         <div className="flex flex-col gap-2 min-w-0">
           <label className="text-sm font-medium text-text-main">Prompt</label>
           <textarea
-            className="w-full min-h-[110px] p-3 rounded-lg border border-border bg-surface-2 text-sm focus:outline-none focus:border-primary/50 transition-colors"
+            className="w-full min-h-[110px] p-3 rounded-lg border border-border bg-surface-2 text-sm text-text-main placeholder:text-text-subtle leading-relaxed shadow-none [text-shadow:none] antialiased focus:outline-none focus:border-primary/50 transition-colors"
             placeholder="Write a Python script to parse CSV..."
             value={prompt}
             onChange={(e) => setPrompt(e.target.value)}
@@ -460,9 +460,9 @@ function ArenaContent() {
                   )}
                 </div>
 
-                <div className="flex-1 min-h-[160px] max-h-[420px] overflow-auto custom-scrollbar bg-surface-2/60 rounded-lg p-3 min-w-0 border border-border-subtle">
+                <div className="flex-1 min-h-[160px] max-h-[420px] overflow-auto custom-scrollbar bg-surface-2 text-text-main rounded-lg p-3 min-w-0 border border-border shadow-none [text-shadow:none]">
                   {streamed ? (
-                    <pre className="text-sm font-mono whitespace-pre-wrap break-words min-w-0">
+                    <pre className="text-sm font-mono text-text-main leading-relaxed whitespace-pre-wrap break-words min-w-0 shadow-none [text-shadow:none] antialiased">
                       {streamed}
                       <span className="animate-pulse">▍</span>
                     </pre>
@@ -501,7 +501,7 @@ function ArenaContent() {
                               <summary className="cursor-pointer text-[11px] text-text-muted hover:text-primary">
                                 Show the raw error
                               </summary>
-                              <pre className="mt-1 max-h-40 overflow-auto custom-scrollbar whitespace-pre-wrap break-words rounded-[var(--r-chip)] bg-surface-2 p-2 text-[10px] text-text-muted border border-border-subtle">
+                              <pre className="mt-1 max-h-40 overflow-auto custom-scrollbar whitespace-pre-wrap break-words rounded-[var(--r-chip)] bg-surface p-2 text-[10px] text-text-muted border border-border shadow-none [text-shadow:none]">
                                 {result.detail}
                               </pre>
                             </details>
@@ -519,13 +519,13 @@ function ArenaContent() {
                           {!result.stopped && (
                             <p className="text-[11px] text-text-muted">Only reasoning came back, with no final answer.</p>
                           )}
-                          <pre className="text-sm font-mono whitespace-pre-wrap flex-1 break-words min-w-0">
+                          <pre className="text-sm font-mono text-text-main leading-relaxed whitespace-pre-wrap flex-1 break-words min-w-0 shadow-none [text-shadow:none] antialiased">
                             {result.thinking}
                           </pre>
                         </div>
                       ) : (
                         <div className="flex flex-col gap-2 min-w-0 h-full">
-                          <pre className="text-sm font-mono whitespace-pre-wrap flex-1 break-words min-w-0">
+                          <pre className="text-sm font-mono text-text-main leading-relaxed whitespace-pre-wrap flex-1 break-words min-w-0 shadow-none [text-shadow:none] antialiased">
                             {result.content}
                           </pre>
                           {result.thinking && (
@@ -533,7 +533,7 @@ function ArenaContent() {
                               <summary className="cursor-pointer text-[11px] text-text-muted hover:text-primary">
                                 Show the reasoning behind this answer
                               </summary>
-                              <pre className="mt-1 max-h-40 overflow-auto custom-scrollbar whitespace-pre-wrap break-words rounded-[var(--r-chip)] bg-surface-2 p-2 text-[11px] text-text-muted border border-border-subtle">
+                              <pre className="mt-1 max-h-40 overflow-auto custom-scrollbar whitespace-pre-wrap break-words rounded-[var(--r-chip)] bg-surface p-2 text-[11px] text-text-muted border border-border shadow-none [text-shadow:none]">
                                 {result.thinking}
                               </pre>
                             </details>

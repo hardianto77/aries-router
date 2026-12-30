@@ -632,7 +632,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       _chatSlotReleased = true;
       releaseConnectionSlot(credentials.connectionId);
     };
-    const isMultiConnProvider = isMultiAccountPool || ((credentials?._activeConnectionCount || 0) > 1 && provider !== "freepi" && provider !== "fp");
+    const isMultiConnProvider = isMultiAccountPool || ((credentials?._activeConnectionCount || 0) > 1 && ((provider !== "freepi" && provider !== "fp") || credentials?.authType === "apikey"));
     let result;
     try {
     const refreshedCredentials = await checkAndRefreshToken(provider, credentials);
