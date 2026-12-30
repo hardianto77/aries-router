@@ -31,6 +31,7 @@ import BulkImportGrokCliModal from "./BulkImportGrokCliModal";
 import CustomConfigCard from "./CustomConfigCard";
 import AutoPingScheduleModal from "./AutoPingScheduleModal";
 import AdcodeAuthModal from "@/shared/components/AdcodeAuthModal";
+import FreeMilkAuthModal from "@/shared/components/FreeMilkAuthModal";
 import MinimaxLeaseButton from "../components/MinimaxLeaseButton.js";
 import { getScheduleSlotLabels } from "@/shared/services/quotaPingSchedule";
 
@@ -61,6 +62,7 @@ export default function ProviderDetailPage() {
   const [showXiaomiMimoModal, setShowXiaomiMimoModal] = useState(false);
   const [showIFlowCookieModal, setShowIFlowCookieModal] = useState(false);
   const [showAdcodeModal, setShowAdcodeModal] = useState(false);
+  const [showFreeMilkModal, setShowFreeMilkModal] = useState(false);
   const [showAddApiKeyModal, setShowAddApiKeyModal] = useState(false);
   const [addConnectionError, setAddConnectionError] = useState("");
   const [showBulkImportCodex, setShowBulkImportCodex] = useState(false);
@@ -179,12 +181,20 @@ export default function ProviderDetailPage() {
       setShowAdcodeModal(true);
       return;
     }
+    if (providerId === "freemilk") {
+      setShowFreeMilkModal(true);
+      return;
+    }
     setShowOAuthModal(true);
   };
 
   const triggerOAuthConnection = () => {
     if (providerId === "adcode") {
       setShowAdcodeModal(true);
+      return;
+    }
+    if (providerId === "freemilk") {
+      setShowFreeMilkModal(true);
       return;
     }
     if (providerId === "antigravity" && typeof window !== "undefined") {
@@ -264,10 +274,12 @@ export default function ProviderDetailPage() {
     providerId === "xai" ? "Grok Build OAuth"
     : providerId === "grok-cli" ? "Grok CLI Device Login"
     : providerId === "kimi" ? "Kimi Coding OAuth"
+    : providerId === "freemilk" ? "FreeMilk Auth / Profile"
     : "OAuth";
   const apiKeyConnectionLabel =
     providerId === "xai" ? "xAI API Key"
     : providerId === "kimi" ? "Kimi API Key"
+    : providerId === "freemilk" ? "Bridge Key"
     : (providerId === "qoder" || providerId === "qoder-cn") ? "PAT"
     : "API Key";
   // Resolve suffix "(level)" for a model when a thinking level is picked and the model supports it.
@@ -2979,6 +2991,15 @@ export default function ProviderDetailPage() {
           providerInfo={providerInfo}
           onSuccess={handleOAuthSuccess}
           onClose={() => setShowAdcodeModal(false)}
+        />
+      )}
+      {providerId === "freemilk" && (
+        <FreeMilkAuthModal
+          isOpen={showFreeMilkModal}
+          providerInfo={providerInfo}
+          proxyPools={proxyPools}
+          onSuccess={handleOAuthSuccess}
+          onClose={() => setShowFreeMilkModal(false)}
         />
       )}
       <AddApiKeyModal

@@ -33,6 +33,11 @@ import { resolveClinepassModels, resolveClineModels } from "open-sse/services/cl
 import { resolveGrokCliModels } from "open-sse/services/grokCliModels.js";
 import { resolveCursorModels } from "open-sse/services/cursorModels.js";
 import { resolveZedModels } from "open-sse/shared/zedAuth.js";
+import {
+  extractFreeMilkProfile,
+  fetchFreeMilkBridgeModels,
+  knownFreeMilkAliases,
+} from "open-sse/services/freemilkAuth.js";
 import { updateProviderCredentials } from "@/sse/services/tokenRefresh";
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
 
@@ -99,8 +104,29 @@ async function resolveFreePiLiveModels() {
   return mapped.length ? { models: mapped } : null;
 }
 
+async function resolveFreeMilkLiveModels(conn) {
+  const profile = extractFreeMilkProfile(conn);
+  if (profile.direct) {
+    const aliases = knownFreeMilkAliases(profile);
+    return { models: FILTERS.freemilk(aliases) };
+  }
+  const proxy = await resolveConnectionProxyConfig(conn?.providerSpecificData || {});
+  try {
+    const out = await fetchFreeMilkBridgeModels({
+      baseUrl: profile.baseURL,
+      apiKey: profile.apiKey,
+      proxyOptions: proxy,
+    });
+    if (out.res.ok && out.models.length > 0) {
+      return { models: FILTERS.freemilk(out.models) };
+    }
+  } catch {}
+  return null;
+}
+
 const LIVE_MODEL_RESOLVERS = {
   freepi: async () => resolveFreePiLiveModels(),
+  freemilk: async (conn) => resolveFreeMilkLiveModels(conn),
   kiro: async (conn) => {
     const result = await resolveKiroModels({
       accessToken: conn.accessToken,

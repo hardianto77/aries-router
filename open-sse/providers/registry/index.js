@@ -153,6 +153,7 @@ import p162 from "./desearch.js";
 import p163 from "./google-ai-plan.js";
 import p164 from "./chatgpt.js";
 import p165 from "./adcode.js";
+import p166 from "./freemilk.js";
 
 export default [
   p0,
@@ -310,4 +311,5 @@ export default [
   p163,
   p164,
   p165,
+  p166,
 ];

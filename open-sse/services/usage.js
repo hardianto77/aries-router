@@ -33,6 +33,7 @@ import { getAwsQuickUsage } from "./usage/aws-quick.js";
 import { getJetBrainsUsage } from "./usage/jetbrains.js";
 import { getChatGptWebUsage } from "./usage/chatgpt-web.js";
 import { getAdcodeUsage } from "./usage/adcode.js";
+import { getFreeMilkUsage } from "./usage/freemilk.js";
 import {
   getIflowUsage,
   getOllamaUsage,
@@ -108,6 +109,8 @@ const USAGE_HANDLERS = {
   "chatgpt-cookie": (c) => getChatGptWebUsage(c, c.proxyOptions),
   adcode: (c) => getAdcodeUsage(c, c.proxyOptions),
   adc: (c) => getAdcodeUsage(c, c.proxyOptions),
+  freemilk: (c) => getFreeMilkUsage(c, c.proxyOptions),
+  fm: (c) => getFreeMilkUsage(c, c.proxyOptions),
   // OpenAI publishes no quota endpoint for Sign in with ChatGPT third-party clients.
   chatgpt: () => ({
     message: "OpenAI exposes no quota API for Sign in with ChatGPT. Check plan usage at https://chatgpt.com/settings/usage.",

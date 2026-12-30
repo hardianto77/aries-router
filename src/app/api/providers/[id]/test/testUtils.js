@@ -19,6 +19,7 @@ import {
 } from "open-sse/services/nous.js";
 import { refreshNousToken } from "open-sse/services/tokenRefresh.js";
 import { acquireFreePiQueueLock, isFreePiApiKeyConnection, probeFreePiInferenceApiKey } from "open-sse/executors/freepi.js";
+import { verifyFreeMilkConnection } from "open-sse/services/freemilkAuth.js";
 import { CODEX_CLI_VERSION } from "open-sse/config/appConstants.js";
 import { buildKiroIdentityHeaders } from "open-sse/shared/kiroIdentity.js";
 import {
@@ -466,6 +467,15 @@ const OAUTH_TEST_CONFIG = {
         return { valid: false, error: err?.message || "GLM test error", refreshed: false };
       }
     },
+  },
+  freemilk: {
+    checkExpiry: false,
+    refreshable: false,
+    customTest: (connection, effectiveProxy) => verifyFreeMilkConnection({
+      apiKey: connection.apiKey || connection.accessToken,
+      providerSpecificData: connection.providerSpecificData || {},
+      proxyOptions: effectiveProxy,
+    }),
   },
   freepi: {
     // /me/stats answers 401 "invalid or expired token" for CLI tokens even while
@@ -1308,6 +1318,14 @@ async function testApiKeyConnection(connection, effectiveProxy = null) {
         // same reason: a GET probe on /me/stats lies about healthy tokens.
         const checked = await probeFreePi(connection, effectiveProxy);
         return { valid: checked.valid, error: checked.error };
+      }
+      case "freemilk": {
+        const checked = await verifyFreeMilkConnection({
+          apiKey: connection.apiKey || connection.accessToken,
+          providerSpecificData: connection.providerSpecificData || {},
+          proxyOptions: effectiveProxy,
+        });
+        return { valid: checked.valid, error: checked.error, warning: checked.warning };
       }
       case "blackbox": {
         const baseUrl = PROVIDERS["blackbox"]?.baseUrl?.replace(/\/chat\/completions$/, "") || "https://api.blackbox.ai/v1";

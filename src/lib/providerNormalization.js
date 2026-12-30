@@ -41,5 +41,21 @@ export function normalizeProviderSpecificData(provider, body = {}, providerSpeci
     if (baseUrl) next.baseUrl = baseUrl;
   }
 
+  if (provider === "freemilk") {
+    const baseUrl = String(
+      next.baseUrl ||
+      next.profileBaseUrl ||
+      body.baseUrl ||
+      body.baseURL ||
+      ""
+    ).trim().replace(/\/+$/, "");
+    if (baseUrl) next.baseUrl = baseUrl;
+    if (!next.mode) {
+      next.mode = (next.profileBaseUrl || next.refreshCredentials || (next.protocol && next.protocol !== "bridge"))
+        ? "profile"
+        : "bridge";
+    }
+  }
+
   return Object.keys(next).length > 0 ? next : null;
 }

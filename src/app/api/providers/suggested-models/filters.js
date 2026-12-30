@@ -112,6 +112,22 @@ export const FILTERS = {
       .map((m) => ({ ...m, isFree: isFreeOpencodeModel(m) }))
       .sort((a, b) => Number(b.isFree) - Number(a.isFree) || a.id.localeCompare(b.id)),
 
+  "freemilk": (models) =>
+    (Array.isArray(models) ? models : [])
+      .map((m) => (typeof m === "string" ? { id: m } : m))
+      .filter((m) => typeof m?.id === "string" && m.id.trim() !== "")
+      .map((m) => ({
+        id: m.id.trim(),
+        name: m.name || `FreeMilk ${m.id.trim()}`,
+        contextLength: m.context_length || m.contextLength || 200000,
+        maxOutput: m.max_output || m.maxOutput || 32000,
+        vision: true,
+        reasoning: true,
+        tools: true,
+        isFree: true,
+      }))
+      .sort((a, b) => a.id.localeCompare(b.id)),
+
   // Generic OpenAI-compatible catalogue ({ data: [{ id, ... }] }) - accept any
   // string id so unknown-type fetchers fail open instead of 400ing.
   "openai": (models) =>

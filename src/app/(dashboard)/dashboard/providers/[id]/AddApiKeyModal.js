@@ -13,6 +13,7 @@ const BULK_PLACEHOLDER = `name1|sk-key1\nname2|sk-key2\nsk-key-only-auto-named`;
 export default function AddApiKeyModal({ isOpen, provider, providerName, isCompatible, isAnthropic, authType, authHint, website, proxyPools, error, existingNames, onSave, onBulkDone, onClose }) {
   const NONE_PROXY_POOL_VALUE = "__none__";
   const isOllamaLocal = provider === "ollama-local";
+  const isFreeMilk = provider === "freemilk";
   const isCookie = authType === "cookie";
   const isXaiApiKey = provider === "xai" && !isCookie;
   const credentialLabel = isCookie
@@ -42,6 +43,7 @@ export default function AddApiKeyModal({ isOpen, provider, providerName, isCompa
     priority: 1,
     proxyPoolId: NONE_PROXY_POOL_VALUE,
     ollamaHostUrl: "",
+    freemilkBaseUrl: "http://127.0.0.1:18611/v1",
   });
   const [geminiParts, setGeminiParts] = useState({ psid: "", psidts: "", extra: "" });
   const [azureData, setAzureData] = useState({
@@ -78,6 +80,9 @@ export default function AddApiKeyModal({ isOpen, provider, providerName, isCompa
   const buildProviderSpecificData = () => {
     if (isOllamaLocal && formData.ollamaHostUrl.trim()) {
       return { baseUrl: formData.ollamaHostUrl.trim() };
+    }
+    if (isFreeMilk) {
+      return { mode: "bridge", baseUrl: (formData.freemilkBaseUrl || "http://127.0.0.1:18611/v1").trim() };
     }
     if (isAzure) {
       return {
@@ -332,6 +337,15 @@ export default function AddApiKeyModal({ isOpen, provider, providerName, isCompa
           onChange={(e) => setFormData({ ...formData, name: e.target.value })}
           placeholder={isOllamaLocal ? "Ollama Local" : "Production Key"}
         />
+        {isFreeMilk && (
+          <Input
+            label="freemilk-bridge Base URL"
+            value={formData.freemilkBaseUrl}
+            onChange={(e) => setFormData({ ...formData, freemilkBaseUrl: e.target.value })}
+            placeholder="http://127.0.0.1:18611/v1"
+            hint="Default local freemilk-bridge URL (or any reachable /v1 bridge endpoint)."
+          />
+        )}
         {isOllamaLocal && (
           <div className="flex gap-2">
             <Input

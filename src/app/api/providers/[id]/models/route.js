@@ -3,6 +3,11 @@ import { getProviderConnectionById, getProviderNodeById, updateProviderConnectio
 
 export const dynamic = "force-dynamic";
 import { AI_PROVIDERS, isOpenAICompatibleProvider, isAnthropicCompatibleProvider } from "@/shared/constants/providers";
+import {
+  extractFreeMilkProfile,
+  fetchFreeMilkBridgeModels,
+  knownFreeMilkAliases,
+} from "open-sse/services/freemilkAuth.js";
 import { GEMINI_CONFIG, ANTIGRAVITY_CONFIG, ZED_HOSTED_CONFIG } from "@/lib/oauth/constants/oauth";
 import {
   extractConnectionTier,
@@ -152,6 +157,45 @@ function resolveConnectionAuthType(connection) {
 function getRegistryModelsConfig(providerId) {
   const entry = AI_PROVIDERS?.[providerId];
   const fetcher = entry?.modelsFetcher;
+  if (providerId === "freemilk" && fetcher?.type && typeof FILTERS[fetcher.type] === "function") {
+    return {
+      customResolver: async (connection) => {
+        const staticModels = getStaticProviderModels(providerId);
+        const profile = extractFreeMilkProfile(connection);
+        if (profile.direct) {
+          return { models: FILTERS.freemilk(knownFreeMilkAliases(profile)), source: "profile" };
+        }
+        const proxy = await resolveConnectionProxyConfig(connection?.providerSpecificData || {});
+        try {
+          const out = await fetchFreeMilkBridgeModels({
+            baseUrl: profile.baseURL,
+            apiKey: profile.apiKey,
+            proxyOptions: proxy,
+          });
+          if (out.res.ok && out.models.length > 0) {
+            return { models: FILTERS.freemilk(out.models), source: "upstream" };
+          }
+          if (staticModels.length > 0) {
+            return {
+              models: staticModels,
+              source: "static-fallback",
+              warning: `freemilk-bridge /models returned HTTP ${out.res.status}; used static fallback.`,
+            };
+          }
+          return { error: `Failed to fetch models: ${out.res.status}`, status: out.res.status };
+        } catch (err) {
+          if (staticModels.length > 0) {
+            return {
+              models: staticModels,
+              source: "static-fallback",
+              warning: `Bridge unreachable (${err?.message || "network error"}); used static fallback.`,
+            };
+          }
+          return { error: `Failed to fetch models: ${err?.message || "network error"}`, status: 502 };
+        }
+      },
+    };
+  }
   if (fetcher?.url && fetcher?.type && typeof FILTERS[fetcher.type] === "function") {
     return {
       customResolver: async (connection) => {

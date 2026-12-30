@@ -3,6 +3,7 @@ import { getProviderNodeById } from "@/models";
 
 export const dynamic = "force-dynamic";
 import { isOpenAICompatibleProvider, isAnthropicCompatibleProvider, isCustomEmbeddingProvider, AI_PROVIDERS } from "@/shared/constants/providers";
+import { verifyFreeMilkConnection } from "open-sse/services/freemilkAuth.js";
 import { getDefaultModel } from "open-sse/config/providerModels.js";
 import { resolveOllamaLocalHost, resolveXiaomiTokenplanBaseUrl, PROVIDERS } from "open-sse/config/providers.js";
 import { openaiToCommandCodeRequest } from "open-sse/translator/request/openai-to-commandcode.js";
@@ -232,6 +233,19 @@ export async function POST(request) {
         return NextResponse.json({
           valid: isValid,
           error: isValid ? null : "Invalid API token or Account ID",
+        });
+      }
+
+      if (provider === "freemilk") {
+        const checked = await verifyFreeMilkConnection({
+          apiKey,
+          baseUrl: body?.providerSpecificData?.baseUrl || body?.baseUrl,
+          providerSpecificData: body?.providerSpecificData || null,
+        });
+        return NextResponse.json({
+          valid: checked.valid,
+          error: checked.valid ? null : (checked.error || "Invalid FreeMilk connection"),
+          warning: checked.warning || null,
         });
       }
 

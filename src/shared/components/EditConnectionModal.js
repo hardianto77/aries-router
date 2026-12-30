@@ -24,6 +24,7 @@ export default function EditConnectionModal({ isOpen, connection, proxyPools, on
     organization: "",
   });
   const [cloudflareData, setCloudflareData] = useState({ accountId: "" });
+  const [freemilkBaseUrl, setFreemilkBaseUrl] = useState("");
   const [awsData, setAwsData] = useState({ profile: "", region: "", accessKeyId: "", sessionToken: "" });
   const [clearAwsSessionToken, setClearAwsSessionToken] = useState(false);
   const [region, setRegion] = useState("");
@@ -54,6 +55,9 @@ export default function EditConnectionModal({ isOpen, connection, proxyPools, on
       if (connection.provider === "cloudflare-ai" && connection.providerSpecificData) {
         setCloudflareData({ accountId: connection.providerSpecificData.accountId || "" });
       }
+      if (connection.provider === "freemilk") {
+        setFreemilkBaseUrl(connection.providerSpecificData?.profileBaseUrl || connection.providerSpecificData?.baseUrl || "http://127.0.0.1:18611/v1");
+      }
       if (AI_PROVIDERS?.[connection.provider]?.credentialForm === "aws") {
         const psd = connection.providerSpecificData || {};
         setAwsData({
@@ -83,6 +87,7 @@ export default function EditConnectionModal({ isOpen, connection, proxyPools, on
   const isDeepSeekWeb = connection?.provider === "deepseek-web";
   const isAzure = connection?.provider === "azure";
   const isCloudflareAi = connection?.provider === "cloudflare-ai";
+  const isFreeMilk = connection?.provider === "freemilk";
   const usesAwsCredentialForm = AI_PROVIDERS?.[connection?.provider]?.credentialForm === "aws";
   const isCompatible = connection
     ? (isOpenAICompatibleProvider(connection.provider) || isAnthropicCompatibleProvider(connection.provider))
@@ -154,6 +159,7 @@ export default function EditConnectionModal({ isOpen, connection, proxyPools, on
           apiKey: formData.apiKey,
           ...(isAzure ? { providerSpecificData: azureData } : {}),
           ...(isCloudflareAi ? { providerSpecificData: cloudflareData } : {}),
+          ...(isFreeMilk ? { providerSpecificData: { ...(connection?.providerSpecificData || {}), baseUrl: freemilkBaseUrl.trim() || "http://127.0.0.1:18611/v1" } } : {}),
           ...(usesAwsCredentialForm ? { providerSpecificData: buildAwsSpecificData() } : {}),
           ...(providerRegions ? { providerSpecificData: buildRegionSpecificData() } : {}),
         }),
@@ -192,6 +198,7 @@ export default function EditConnectionModal({ isOpen, connection, proxyPools, on
                 apiKey: formData.apiKey,
                 ...(isAzure ? { providerSpecificData: azureData } : {}),
                 ...(isCloudflareAi ? { providerSpecificData: cloudflareData } : {}),
+                ...(isFreeMilk ? { providerSpecificData: { ...(connection?.providerSpecificData || {}), baseUrl: freemilkBaseUrl.trim() || "http://127.0.0.1:18611/v1" } } : {}),
                 ...(usesAwsCredentialForm ? { providerSpecificData: buildAwsSpecificData() } : {}),
                 ...(providerRegions ? { providerSpecificData: buildRegionSpecificData() } : {}),
               }),
@@ -223,6 +230,14 @@ export default function EditConnectionModal({ isOpen, connection, proxyPools, on
       }
       if (isCloudflareAi) {
         updates.providerSpecificData = { accountId: cloudflareData.accountId };
+      }
+      if (isFreeMilk) {
+        const cleaned = freemilkBaseUrl.trim() || "http://127.0.0.1:18611/v1";
+        updates.providerSpecificData = {
+          ...(connection?.providerSpecificData || {}),
+          baseUrl: cleaned,
+          ...(connection?.providerSpecificData?.mode === "profile" ? { profileBaseUrl: cleaned } : {}),
+        };
       }
       if (usesAwsCredentialForm) {
         updates.providerSpecificData = buildAwsSpecificData();
@@ -368,6 +383,14 @@ export default function EditConnectionModal({ isOpen, connection, proxyPools, on
           </div>
         )}
 
+        {isFreeMilk && (
+          <Input
+            label="FreeMilk Endpoint / Bridge Base URL"
+            value={freemilkBaseUrl}
+            onChange={(e) => setFreemilkBaseUrl(e.target.value)}
+            placeholder="http://127.0.0.1:18611/v1"
+          />
+        )}
         {usesAwsCredentialForm && (
           <div className="bg-sidebar/50 p-4 rounded-lg border border-accent/20">
             <h3 className="font-semibold mb-3 text-sm">AWS Bedrock Credentials</h3>
