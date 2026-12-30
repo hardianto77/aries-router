@@ -717,8 +717,8 @@ async function selectProviderCredentials(provider, excludeConnectionIds = null, 
         const activeList = eligiblePools.length > 0 ? eligiblePools : validPools;
 
         if (activeList.length > 0) {
-          const fastPools = activeList.filter((p) => (p.latencyMs || 9999) <= 1500);
-          const candidatePools = (fastPools.length >= 4 ? fastPools : activeList).slice(0, 16);
+          const fastPools = activeList.filter((p) => (p.latencyMs || 9999) <= 2200);
+          const candidatePools = (fastPools.length >= 4 ? fastPools : activeList).slice(0, 20);
           const poolIds = candidatePools.map((p) => p.id);
           const rotMode = (providerOverride.rotateStrategy && providerOverride.rotateStrategy !== "none") ? providerOverride.rotateStrategy : "round-robin";
           const pickedPoolId = pickProxyPoolId(poolIds, rotMode, providerId) || poolIds[0];

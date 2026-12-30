@@ -97,6 +97,8 @@ export const ERROR_RULES = [
   { provider: "freepi", text: "hourly_ceiling", cooldownMs: 120 * 1000 },
   { provider: "freepi", text: "insufficient_credits", cooldownMs: COOLDOWN.billing },
   { text: "requests per minute limit reached", cooldownMs: 30 * 1000 },
+  { text: "too many requests right now", cooldownMs: 30 * 1000 },
+  { text: "free_tier_limit_reached", cooldownMs: COOLDOWN.billing },
   // This free-pi account has no vision. The 403 is about the shape of THIS request,
   // not the health of the token: locking the (single) account turned one image in a
   // prompt into a two-minute outage for the whole model. Fail the request, keep the
