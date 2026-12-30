@@ -443,9 +443,6 @@ export const PROVIDER_CAPABILITIES = {
     // gateway-wide) — and the synced catalog carries maxOutput 128000.
     "claude-haiku-5-5": { vision: true, reasoning: true, search: true, thinkingFormat: "commandcode", thinkingEffortSupported: true, contextWindow: 1000000, maxOutput: 128000 },
   },
-  "freemilk": {
-    "opus-5.5": { tools: true, vision: true, reasoning: true, thinkingFormat: "openai", contextWindow: 200000, maxOutput: 32000 },
-  },
   "adcode": {
     "tagflow-code-flash-1": { tools: true, reasoning: true, thinkingFormat: "openai", contextWindow: 1000000, maxOutput: 50000 },
     "tagflow-code-27b": { tools: true, reasoning: true, thinkingFormat: "openai", contextWindow: 262144, maxOutput: 50000 },

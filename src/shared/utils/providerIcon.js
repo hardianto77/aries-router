@@ -43,11 +43,6 @@ const ICON_ALIASES = {
   "gpt-me": "openai",
   adcode: "adcode.svg",
   adc: "adcode.svg",
-  freemilk: "freemilk.svg",
-  fm: "freemilk.svg",
-  "free-milk": "freemilk.svg",
-  milq: "freemilk.svg",
-  "opencode-freemilk-auth": "freemilk.svg",
 };
 
 const TYPE_PREFIX_ALIASES = {

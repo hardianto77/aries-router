@@ -53,7 +53,6 @@ const loadLazy = (file, exportName, cacheKey, args = []) => ({
       case "./devin-cli.js": return import("./devin-cli.js");
       case "./zcode.js": return import("./zcode.js");
       case "./adcode.js": return import("./adcode.js");
-      case "./freemilk.js": return import("./freemilk.js");
       case "./venice.js": return import("./venice.js");
       case "./aws-quick.js": return import("./aws-quick.js");
       case "./jetbrains.js": return import("./jetbrains.js");
@@ -83,7 +82,6 @@ const geminiWebEntry = loadLazy("./gemini-web.js", "GeminiWebExecutor", "gemini-
 const kimiWebEntry = loadLazy("./kimi-web.js", "KimiWebExecutor", "kimi-web");
 const chatgptWebEntry = loadLazy("./chatgpt-web.js", "ChatGptWebExecutor", "chatgpt-web");
 const adcodeEntry = loadLazy("./adcode.js", "AdcodeExecutor", "adcode");
-const freemilkEntry = loadLazy("./freemilk.js", "FreeMilkExecutor", "freemilk");
 const veniceEntry = loadLazy("./venice.js", "VeniceExecutor", "venice");
 const awsQuickEntry = loadLazy("./aws-quick.js", "AwsQuickExecutor", "aws-quick");
 const jetbrainsEntry = loadLazy("./jetbrains.js", "JetBrainsExecutor", "jetbrains");
@@ -152,11 +150,6 @@ const executorFactories = {
   "glm-cn": loadLazy("./zcode.js", "ZCodeExecutor", "glm-cn", ["glm-cn"]),
   adcode: adcodeEntry,
   adc: adcodeEntry,
-  freemilk: freemilkEntry,
-  fm: freemilkEntry,
-  "free-milk": freemilkEntry,
-  milq: freemilkEntry,
-  "opencode-freemilk-auth": freemilkEntry,
   freepi: freepiEntry,
   fp: freepiEntry,
   venice: veniceEntry,
