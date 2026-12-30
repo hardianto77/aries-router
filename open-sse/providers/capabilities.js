@@ -647,6 +647,8 @@ export const PATTERN_CAPABILITIES = [
   { pattern: "*gemini-2.5*",    caps: { vision: true, audioInput: true, videoInput: true, reasoning: true, search: true, thinkingFormat: "gemini-budget", thinkingRange: { min: 0, max: 24576 }, contextWindow: 1048576, maxOutput: 65536 } },
   { pattern: "*gemini-2*",      caps: { vision: true, audioInput: true, videoInput: true, search: true, contextWindow: 1048576, maxOutput: 65536 } },
   { pattern: "*gemini*",        caps: { vision: true, search: true, contextWindow: 1048576 } },
+  { pattern: "*gemma-4*",       caps: { vision: true, reasoning: true, thinkingFormat: "openai", contextWindow: 262144, maxOutput: 131072 } },
+  { pattern: "*gemma-3*",       caps: { vision: true, contextWindow: 131072 } },
   { pattern: "*gemma*",         caps: { vision: true, contextWindow: 128000 } },
   { pattern: "*nanobanana*",    caps: { vision: true, imageOutput: true } },
 
@@ -675,7 +677,7 @@ export const PATTERN_CAPABILITIES = [
   { pattern: "*gpt-4-turbo*",   caps: { vision: true, contextWindow: 128000 } },
   { pattern: "*gpt-4*",         caps: { contextWindow: 128000 } },
   { pattern: "*gpt-3.5*",       caps: { contextWindow: 16385, maxOutput: 4096 } },
-  { pattern: "*gpt-oss*",       caps: { reasoning: true, thinkingFormat: "openai", contextWindow: 128000 } },
+  { pattern: "*gpt-oss*",       caps: { reasoning: true, thinkingFormat: "openai", contextWindow: 131072, maxOutput: 65536 } },
 
   // ── OpenAI o-series (reasoning, vision) ──────────────────────────
   { pattern: "*o1-mini*",       caps: { reasoning: true, thinkingFormat: "openai", contextWindow: 128000 } },
@@ -756,6 +758,9 @@ export const PATTERN_CAPABILITIES = [
   { pattern: "*deepseek-v4*",   caps: { reasoning: true, thinkingFormat: "deepseek", thinkingEffortSupported: true, contextWindow: 1000000, maxOutput: 384000 } },
   { pattern: "*reasoner*",      caps: { reasoning: true, thinkingFormat: "deepseek", thinkingCanDisable: false, contextWindow: 128000 } },
   { pattern: "*deepseek-r*",    caps: { reasoning: true, thinkingFormat: "deepseek", thinkingCanDisable: false, contextWindow: 128000 } },
+  { pattern: "*deepseek-v3.2*", caps: { reasoning: true, thinkingFormat: "deepseek", contextWindow: 163840 } },
+  { pattern: "*deepseek-v3-2*", caps: { reasoning: true, thinkingFormat: "deepseek", contextWindow: 163840 } },
+  { pattern: "*deepseek-v3.1*", caps: { reasoning: true, thinkingFormat: "deepseek", contextWindow: 163840 } },
   { pattern: "*deepseek-chat*", caps: { contextWindow: 128000 } },
   { pattern: "*deepseek*",      caps: { reasoning: true, thinkingFormat: "deepseek", contextWindow: 128000 } },
 
@@ -774,11 +779,22 @@ export const PATTERN_CAPABILITIES = [
 
   // ── Llama (4 = vision/1M; 3.x = text-only/128K) ──────────────────
   { pattern: "*llama-4*",       caps: { vision: true, contextWindow: 1000000 } },
+  { pattern: "*llama-3.3*",     caps: { contextWindow: 131072 } },
+  { pattern: "*llama-3.2*",     caps: { contextWindow: 131072 } },
+  { pattern: "*llama-3.1*",     caps: { contextWindow: 131072 } },
   { pattern: "*llama*",         caps: { contextWindow: 128000 } },
 
   // ── Mistral (Large 3 = vision/256K; codestral text) ──────────────
   { pattern: "*codestral*",     caps: { contextWindow: 256000 } },
+  { pattern: "*mistral-5*",     caps: { vision: true, reasoning: true, contextWindow: 1048576, maxOutput: 262144 } },
+  { pattern: "*mistral-large-4*", caps: { vision: true, reasoning: true, contextWindow: 1048576, maxOutput: 262144 } },
   { pattern: "*mistral-large*", caps: { vision: true, contextWindow: 256000 } },
+  { pattern: "*mistral-small-26*", caps: { vision: true, contextWindow: 262144 } },
+  { pattern: "*ministral-14b*", caps: { vision: true, contextWindow: 262144 } },
+  { pattern: "*ministral-8b*",  caps: { vision: true, contextWindow: 262144 } },
+  { pattern: "*ministral-3b*",  caps: { vision: true, contextWindow: 131072 } },
+  { pattern: "*mistral-small-3.2*", caps: { vision: true, contextWindow: 131072 } },
+  { pattern: "*mistral-nemo*",  caps: { contextWindow: 131072 } },
   { pattern: "*mistral*",       caps: { contextWindow: 128000 } },
 
   // ── Cohere (Command A Vision = vision; others text) ──────────────
@@ -809,8 +825,23 @@ export const PATTERN_CAPABILITIES = [
   // ── Others ───────────────────────────────────────────────────────
   { pattern: "*hunyuan*",       caps: { reasoning: true, thinkingFormat: "hunyuan", contextWindow: 262144, maxOutput: 262144 } },
   { pattern: "hy3*",            caps: { reasoning: true, thinkingFormat: "hunyuan", contextWindow: 262144, maxOutput: 262144 } },
+  { pattern: "*inkling*",       caps: { reasoning: true, thinkingFormat: "openai", contextWindow: 1048576, maxOutput: 262144 } },
+  { pattern: "*step-5*",        caps: { vision: true, reasoning: true, thinkingFormat: "step", contextWindow: 1000000, maxOutput: 64000 } },
+  { pattern: "*step-3.7*",      caps: { vision: true, reasoning: true, thinkingFormat: "step", contextWindow: 256000, maxOutput: 131072 } },
   { pattern: "*step-*",         caps: { reasoning: true, thinkingFormat: "step", contextWindow: 128000 } },
+  { pattern: "*nemotron-3.5-super*", caps: { vision: true, videoInput: true, reasoning: true, contextWindow: 1048576, maxOutput: 131072 } },
+  { pattern: "*nemotron-3.5-lightning*", caps: { reasoning: true, contextWindow: 262144, maxOutput: 262144 } },
+  { pattern: "*nemotron-3.5-bolt*", caps: { vision: true, reasoning: true, contextWindow: 131072, maxOutput: 65536 } },
+  { pattern: "*nemotron*sea-lion*", caps: { vision: true, reasoning: true, contextWindow: 262144, maxOutput: 262144 } },
+  { pattern: "*nemotron-3-ultra*", caps: { reasoning: true, contextWindow: 262144, maxOutput: 131072 } },
+  { pattern: "*nemotron-3-super*", caps: { reasoning: true, contextWindow: 256000, maxOutput: 65536 } },
+  { pattern: "*nemotron*omni*", caps: { reasoning: true, contextWindow: 256000, maxOutput: 65536 } },
+  { pattern: "*nemotron*nano-30b*", caps: { reasoning: true, contextWindow: 262144, maxOutput: 65536 } },
+  { pattern: "*nemotron-nano*", caps: { reasoning: true, contextWindow: 131072, maxOutput: 65536 } },
   { pattern: "*nemotron*",      caps: { reasoning: true, contextWindow: 128000 } },
+  { pattern: "*ling-3.1*",      caps: { reasoning: true, contextWindow: 262144, maxOutput: 131072 } },
+  { pattern: "*ling-3.2*",      caps: { reasoning: true, contextWindow: 262144, maxOutput: 131072 } },
+  { pattern: "*ling-3.0*",      caps: { reasoning: true, contextWindow: 256000, maxOutput: 32000 } },
   { pattern: "*ling-*",         caps: { reasoning: true, contextWindow: 128000 } },
 ];
 

@@ -540,9 +540,11 @@ export async function buildModelsList(kindFilter, options = {}) {
         isOpenAICompatibleProvider(providerId) || isAnthropicCompatibleProvider(providerId);
 
       // Build kind lookup for static models so we can filter even when only IDs are exposed
+      const staticModelById = new Map(providerModels.filter((m) => m?.id).map((m) => [m.id, m]));
       const staticModelKindById = new Map(
         providerModels.map((m) => [m.id, modelKind(m)])
       );
+      let liveModelById = new Map();
       let liveModelKindById = new Map();
       let liveCapabilitiesById = new Map();
 
@@ -563,6 +565,7 @@ export async function buildModelsList(kindFilter, options = {}) {
         rawModelIds = liveModels
           .map((m) => m?.id)
           .filter((id) => typeof id === "string" && id.trim() !== "");
+        liveModelById = new Map(liveModels.filter((m) => m?.id).map((m) => [m.id, m]));
         liveModelKindById = new Map(
           liveModels.filter((m) => m?.id).map((m) => [m.id, modelKind(m)])
         );
@@ -664,8 +667,18 @@ export async function buildModelsList(kindFilter, options = {}) {
         // Emitted at top level because not every client recurses into nested
         // objects; the camelCase `capabilities` block stays for compatibility.
         if (kind === LLM_KIND || allowAsLlm) {
-          let contextWindow = caps?.contextWindow;
-          let maxOutput = caps?.maxOutput;
+          const liveMeta = liveModelById.get(modelId);
+          const staticMeta = staticModelById.get(modelId);
+          let contextWindow = (Number.isFinite(liveMeta?.contextLength) && liveMeta.contextLength > 0)
+            ? liveMeta.contextLength
+            : (Number.isFinite(staticMeta?.contextLength) && staticMeta.contextLength > 0)
+              ? staticMeta.contextLength
+              : caps?.contextWindow;
+          let maxOutput = (Number.isFinite(liveMeta?.maxOutput) && liveMeta.maxOutput > 0)
+            ? liveMeta.maxOutput
+            : (Number.isFinite(staticMeta?.maxOutput) && staticMeta.maxOutput > 0)
+              ? staticMeta.maxOutput
+              : caps?.maxOutput;
           // Live-catalog and service-kind capabilities are usually partial
           // (often just { tools: true }), so fill the gaps from the static
           // table rather than emitting null and leaving clients to guess.
@@ -724,8 +737,10 @@ export async function buildModelsList(kindFilter, options = {}) {
         owned_by: alias,
       };
       if (caps) entry.capabilities = caps;
-      if (Number.isFinite(caps?.contextWindow)) entry.context_length = caps.contextWindow;
-      if (Number.isFinite(caps?.maxOutput)) entry.max_completion_tokens = caps.maxOutput;
+      const ctx = (Number.isFinite(model?.contextLength) && model.contextLength > 0) ? model.contextLength : caps?.contextWindow;
+      const out = (Number.isFinite(model?.maxOutput) && model.maxOutput > 0) ? model.maxOutput : caps?.maxOutput;
+      if (Number.isFinite(ctx)) entry.context_length = ctx;
+      if (Number.isFinite(out)) entry.max_completion_tokens = out;
       models.push(entry);
     }
   }
@@ -755,11 +770,10 @@ export async function buildModelsList(kindFilter, options = {}) {
         owned_by: alias,
       };
       if (caps) entry.capabilities = caps;
-      if (Number.isFinite(caps?.contextWindow)) entry.context_length = caps.contextWindow;
-      if (Number.isFinite(live?.contextLength) && !Number.isFinite(entry.context_length)) {
-        entry.context_length = live.contextLength;
-      }
-      if (Number.isFinite(caps?.maxOutput)) entry.max_completion_tokens = caps.maxOutput;
+      const liveCtx = Number.isFinite(live?.contextLength) && live.contextLength > 0 ? live.contextLength : caps?.contextWindow;
+      const liveOut = Number.isFinite(live?.maxOutput) && live.maxOutput > 0 ? live.maxOutput : caps?.maxOutput;
+      if (Number.isFinite(liveCtx)) entry.context_length = liveCtx;
+      if (Number.isFinite(liveOut)) entry.max_completion_tokens = liveOut;
       models.push(entry);
     }
   }

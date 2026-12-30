@@ -24,7 +24,7 @@ import {
 import { PROVIDER_ID_TO_ALIAS } from "@/shared/constants/models";
 import { PROVIDER_MODELS } from "open-sse/config/providerModels.js";
 import { getCapabilitiesForModel } from "open-sse/providers/capabilities.js";
-import { FILTERS } from "@/app/api/providers/suggested-models/filters.js";
+import { FILTERS, extractUpstreamLimits } from "@/app/api/providers/suggested-models/filters.js";
 import { resolveKiroModels } from "open-sse/services/kiroModels.js";
 import { resolveKimchiModels } from "open-sse/services/kimchiModels.js";
 import { resolveQoderModels, routableQoderModels } from "open-sse/services/qoderModels.js";
@@ -250,13 +250,14 @@ async function fetchCompatibleModelIds(connection, nodeMap = null) {
 
     const rawModels = parseOpenAIStyleModels(await response.json());
 
-    return Array.from(
-      new Set(
-        rawModels
-          .map((model) => model?.id || model?.name || model?.model)
-          .filter((modelId) => typeof modelId === "string" && modelId.trim() !== "")
-      )
-    );
+    const seen = new Map();
+    for (const model of rawModels) {
+      const rawId = model?.id || model?.name || model?.model;
+      const id = typeof rawId === "string" ? rawId.trim() : "";
+      if (!id || seen.has(id)) continue;
+      seen.set(id, { id, ...extractUpstreamLimits(model) });
+    }
+    return Array.from(seen.values());
   } catch {
     return [];
   }
@@ -312,10 +313,12 @@ async function resolveCatalog(conn, providerId, { nodeMap = null, candidateConns
   if (needsCompatibleCatalog(providerId, conn)) {
     const candidates = Array.isArray(candidateConns) && candidateConns.length > 0 ? candidateConns : [conn];
     for (const candidate of candidates.slice(0, 3)) {
-      const ids = await fetchCompatibleModelIds(candidate, nodeMap);
-      if (ids.length > 0) {
+      const models = await fetchCompatibleModelIds(candidate, nodeMap);
+      if (models.length > 0) {
+        const ids = models.map((m) => m.id);
+        entry.models = models;
         entry.ids = ids;
-        persist(`compat:${key}`, { ids });
+        persist(`compat:${key}`, { models, ids });
         break;
       }
     }
@@ -341,7 +344,7 @@ async function hydrate(connections) {
         catalogCache.set(key, {
           providerId,
           connId: conn?.id ?? "noauth",
-          models: live?.models?.length ? live.models : undefined,
+          models: live?.models?.length ? live.models : (compat?.models?.length ? compat.models : undefined),
           ids: compat?.ids?.length ? compat.ids : undefined,
         });
       }),

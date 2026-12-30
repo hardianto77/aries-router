@@ -60,7 +60,13 @@ export const FALLBACK_SUGGESTIONS = {
     })),
   "opencode-free": (opencodeRegistry.models || [])
     .filter((m) => typeof m?.id === "string" && m.id)
-    .map((m) => ({ id: m.id, name: m.name || m.id, isFree: isFreeOpencodeModel(m) }))
+    .map((m) => ({
+      id: m.id,
+      name: m.name || m.id,
+      isFree: isFreeOpencodeModel(m),
+      ...(Number.isFinite(m.contextLength) && m.contextLength > 0 ? { contextLength: m.contextLength } : {}),
+      ...(Number.isFinite(m.maxOutput) && m.maxOutput > 0 ? { maxOutput: m.maxOutput } : {}),
+    }))
     .sort((a, b) => Number(b.isFree) - Number(a.isFree) || a.id.localeCompare(b.id)),
 };
 
@@ -74,6 +80,39 @@ export const FALLBACK_SUGGESTIONS = {
  */
 export const onlyFree = (list) => (Array.isArray(list) ? list.filter((m) => m?.isFree === true) : []);
 
+const pickPositive = (...vals) => {
+  for (const v of vals) {
+    const n = Number(v);
+    if (Number.isFinite(n) && n > 0) return n;
+  }
+  return undefined;
+};
+
+export function extractUpstreamLimits(m) {
+  if (!m || typeof m !== "object") return {};
+  const contextLength = pickPositive(
+    m.max_input_tokens,
+    m.context_length,
+    m.contextLength,
+    m.context_window,
+    m.max_model_len,
+    m.limit?.context,
+    m.limit?.input,
+    m.top_provider?.context_length
+  );
+  const maxOutput = pickPositive(
+    m.max_output_tokens,
+    m.maxOutput,
+    m.max_completion_tokens,
+    m.limit?.output,
+    m.top_provider?.max_completion_tokens
+  );
+  return {
+    ...(contextLength ? { contextLength } : {}),
+    ...(maxOutput ? { maxOutput } : {}),
+  };
+}
+
 export const FILTERS = {
   "openrouter-free": (models) =>
     (Array.isArray(models) ? models : [])
@@ -85,7 +124,7 @@ export const FILTERS = {
         return {
           id: m.id,
           name: m.name || m.id,
-          contextLength: m.context_length,
+          ...extractUpstreamLimits(m),
           isFree: Boolean(isFree),
         };
       })
@@ -97,7 +136,7 @@ export const FILTERS = {
       .map((m) => ({
         id: m.id,
         name: m.name || m.id,
-        contextLength: m.context_length,
+        ...extractUpstreamLimits(m),
         isFree: true,
       }))
       .sort((a, b) => (b.contextLength || 0) - (a.contextLength || 0)),
@@ -107,8 +146,11 @@ export const FILTERS = {
   // decided by the same rule the free-only consumers below rely on.
   "opencode-free": (models) =>
     (Array.isArray(models) ? models : [])
-      .map((m) => ({ id: opencodeModelId(m), name: opencodeModelId(m) }))
-      .filter((m) => m.id)
+      .map((m) => {
+        const id = opencodeModelId(m);
+        return id ? { id, name: id, ...extractUpstreamLimits(m) } : null;
+      })
+      .filter(Boolean)
       .map((m) => ({ ...m, isFree: isFreeOpencodeModel(m) }))
       .sort((a, b) => Number(b.isFree) - Number(a.isFree) || a.id.localeCompare(b.id)),
 
@@ -128,7 +170,7 @@ export const FILTERS = {
         return {
           id: m.id,
           name: m.name || m.id,
-          contextLength: m.context_length || m.contextLength,
+          ...extractUpstreamLimits(m),
           isFree: Boolean(isFree),
         };
       })

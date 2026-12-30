@@ -709,8 +709,8 @@ export function openaiResponsesToOpenAIResponse(chunk, state) {
     return null;
   }
 
-  // Reasoning summary delta → emit as reasoning_content for client thinking display
-  if (eventType === "response.reasoning_summary_text.delta") {
+  // Reasoning text/summary delta → emit as reasoning_content for client thinking display
+  if (eventType === "response.reasoning_summary_text.delta" || eventType === "response.reasoning_text.delta" || eventType === "response.reasoning.delta") {
     const delta = data.delta || "";
     if (!delta) return null;
     return buildChunk(
