@@ -85,7 +85,8 @@ function interleaveOldAndNew(connections) {
   const healthy = [];
   const rest = [];
   for (const c of connections) {
-    if (c.testStatus === "active" || (!c.lastError && c.testStatus !== "error")) {
+    const clean = !c.lastError && c.testStatus !== "error" && c.testStatus !== "unavailable" && c.testStatus !== "needs_reauth" && c.testStatus !== "expired";
+    if (clean) {
       healthy.push(c);
     } else {
       rest.push(c);
@@ -727,7 +728,9 @@ async function selectProviderCredentials(provider, excludeConnectionIds = null, 
         const activeList = eligiblePools.length > 0 ? eligiblePools : validPools;
 
         if (activeList.length > 0) {
-          const poolIds = activeList.map((p) => p.id);
+          const fastPools = activeList.filter((p) => (p.latencyMs || 9999) <= 2500);
+          const candidatePools = (fastPools.length >= 3 ? fastPools : activeList).slice(0, 20);
+          const poolIds = candidatePools.map((p) => p.id);
           const rotMode = (providerOverride.rotateStrategy && providerOverride.rotateStrategy !== "none") ? providerOverride.rotateStrategy : "round-robin";
           const pickedPoolId = pickProxyPoolId(poolIds, rotMode, providerId) || poolIds[0];
           if (pickedPoolId) {

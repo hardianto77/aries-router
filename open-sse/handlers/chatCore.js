@@ -6,6 +6,7 @@ import { FORMATS } from "../translator/formats.js";
 import { normalizeClaudePassthrough, anchorClaudeCache, addDefaultThinking } from "../translator/formats/claude.js";
 import { createStreamController } from "../utils/streamHandler.js";
 import { refreshWithRetry } from "../services/tokenRefresh.js";
+import { canRefreshCredentials } from "../services/oauthCredentialManager.js";
 import { createRequestLogger } from "../utils/requestLogger.js";
 import { getModelTargetFormat, getModelSupportedFormats, getModelStrip, getModelUpstreamId, getModelType, PROVIDER_ID_TO_ALIAS } from "../config/providerModels.js";
 import { PROVIDERS } from "../config/providers.js";
@@ -94,6 +95,16 @@ const NON_AUTH_403_HINTS = [
   "device_verification_required",
   "sponsor_card_required",
   "desktop_client_required",
+  "conversation_pin",
+  "belongs to another",
+  "data sharing",
+  "being refused",
+  "account is suspended",
+  "verify-account",
+  "not activated",
+  "invalid credentials",
+  "invalid api key",
+  "invalid_api_key",
   "permission",
   "quota",
   "credit",
@@ -707,8 +718,10 @@ export async function handleChatCore({ body, stripRefusal = false, modelInfo, cr
   // refresh attempts (~6-12s) and then reported "provider failed after retries"
   // for an error the caller could have seen immediately.
   const isCookieAuth = credentials?.authType === "cookie" || executor.config?.authType === "cookie";
+  const isApiKeyAuth = credentials?.authType === "apikey";
+  const supportsRefresh = !isApiKeyAuth && canRefreshCredentials(provider, credentials);
   const forbiddenIsAuth = providerResponse.status !== HTTP_STATUS.FORBIDDEN || !(await isNonAuthForbidden(providerResponse));
-  if (!executor.noAuth && !isCookieAuth && (providerResponse.status === HTTP_STATUS.UNAUTHORIZED || (providerResponse.status === HTTP_STATUS.FORBIDDEN && forbiddenIsAuth))) {
+  if (!executor.noAuth && !isCookieAuth && supportsRefresh && (providerResponse.status === HTTP_STATUS.UNAUTHORIZED || (providerResponse.status === HTTP_STATUS.FORBIDDEN && forbiddenIsAuth))) {
     try {
       // Mutate credentials after each successful refresh: rotating refresh_token
       // providers (xAI/grok-cli) issue a new RT on every refresh; without this,

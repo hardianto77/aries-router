@@ -143,7 +143,17 @@ export const ERROR_RULES = [
   // through the all-accounts-locked 503 envelope only got the generic
   // transient cooldown instead of rate-limit backoff.
   { text: "exceeded your current quota", backoff: true },
-  { text: "concurrency limit",        cooldownMs: COOLDOWN.short },
+  { text: "concurrency limit",        cooldownMs: 3000 },
+  { text: "model_concurrency",        cooldownMs: 3000 },
+  { text: "at concurrency capacity",  cooldownMs: 3000 },
+  { text: "invalid credentials",      cooldownMs: COOLDOWN.billing },
+  { text: "invalid_api_key",          cooldownMs: COOLDOWN.billing },
+  { text: "invalid api key",          cooldownMs: COOLDOWN.billing },
+  { text: "account is suspended",     cooldownMs: COOLDOWN.billing },
+  { text: "please confirm free-model data sharing", cooldownMs: COOLDOWN.billing },
+  { text: "requests from your account are being refused", cooldownMs: COOLDOWN.billing },
+  { text: "free_tier_not_activated",  cooldownMs: COOLDOWN.billing },
+  { text: "verify-account",           cooldownMs: COOLDOWN.billing },
   { text: "quota exceeded",           backoff: true },
   { text: "insufficient credit",      backoff: true },
   { text: "credit balance is too low", backoff: true },

@@ -789,15 +789,18 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
     // Exhausted Antigravity model is blocked only in RAM cache until upstream resetAt.
     // Do not persist a modelLock_* for this path.
     const boundPoolId = credentials?.providerSpecificData?.connectionProxyPoolId;
+    const isProxyRateLimit = isMultiConnProvider && Number(result.status) === 429 && boundPoolId && provider !== "freepi" && provider !== "fp";
     if (
       (typeof credentials.connectionId === "string" && credentials.connectionId.startsWith("noauth-proxy:") && (result.status === 429 || result.status === 403)) ||
+      isProxyRateLimit ||
       (boundPoolId && [407, 502, 504, 524].includes(Number(result.status)))
     ) {
       const badPoolId = credentials.connectionId?.startsWith?.("noauth-proxy:")
         ? credentials.connectionId.slice("noauth-proxy:".length)
         : boundPoolId;
       if (badPoolId) {
-        try { quarantineProxy(badPoolId, 3 * 60 * 1000, provider); } catch {}
+        const ttlMs = Number(result.status) === 429 ? 45 * 1000 : 3 * 60 * 1000;
+        try { quarantineProxy(badPoolId, ttlMs, provider); } catch {}
       }
     }
 
@@ -858,7 +861,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
         consecutiveBillingOrPermFails = 0;
       }
       const activeConnCount = Number(credentials?._activeConnectionCount || 0);
-      const maxMultiTries = Math.min(Math.max(12, activeConnCount), 35);
+      const maxMultiTries = Math.min(Math.max(16, activeConnCount), 45);
       const maxFails = isFreeNoAuthRotator ? 40 : (isMultiConnProvider ? maxMultiTries : 4);
       const hitSizeCap = !isFreeNoAuthRotator && isMultiConnProvider && excludeConnectionIds.size >= maxMultiTries;
       if (

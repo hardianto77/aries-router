@@ -6,6 +6,13 @@ import {
 } from "../translator/request/openai-responses.js";
 
 const DEFAULT_TIMEOUT_MS = 3000;
+const UNREACHABLE_COOLDOWN_MS = 60 * 1000;
+const unreachableUntilByEndpoint = new Map();
+
+function isUnreachableError(error) {
+  const code = String(error?.cause?.code || error?.code || "");
+  return code === "EAI_AGAIN" || code === "ENOTFOUND" || code === "ECONNREFUSED" || code === "EHOSTUNREACH";
+}
 
 function normalizeTimeout(value) {
   return typeof value === "number" && Number.isFinite(value) && value > 0
@@ -216,6 +223,11 @@ function applyKiroHeadroomMessages(projection, compressedMessages, diagnostics) 
 async function callCompress(url, messages, model, timeoutMs, compressUserMessages, diagnostics) {
   const endpoint = buildCompressEndpoint(url);
   diagnostics.endpoint = maskEndpoint(endpoint);
+  const cooldownUntil = unreachableUntilByEndpoint.get(endpoint) || 0;
+  if (cooldownUntil > Date.now()) {
+    setDiagnostic(diagnostics, "endpoint unreachable (cooldown)");
+    return null;
+  }
   const payload = { messages, model };
   if (compressUserMessages) payload.config = { compress_user_messages: true };
   let res;
@@ -226,7 +238,15 @@ async function callCompress(url, messages, model, timeoutMs, compressUserMessage
       body: JSON.stringify(payload),
       signal: AbortSignal.timeout(timeoutMs),
     });
+    if (unreachableUntilByEndpoint.has(endpoint)) unreachableUntilByEndpoint.delete(endpoint);
   } catch (error) {
+    if (isUnreachableError(error)) {
+      unreachableUntilByEndpoint.set(endpoint, Date.now() + UNREACHABLE_COOLDOWN_MS);
+      if (unreachableUntilByEndpoint.size > 32) {
+        const oldest = unreachableUntilByEndpoint.keys().next().value;
+        if (oldest !== undefined) unreachableUntilByEndpoint.delete(oldest);
+      }
+    }
     setDiagnostic(diagnostics, `request failed: ${describeFetchError(error)}`);
     return null;
   }

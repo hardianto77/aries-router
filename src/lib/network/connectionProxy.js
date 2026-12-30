@@ -58,13 +58,15 @@ const quarantinedProxies = new Map();
 const NEVER_QUARANTINE_POOLS = new Set(["warp-local-40000", "resi-gw-20188"]);
 
 export function quarantineProxy(poolId, ttlMs = 15 * 60 * 1000, scope = null) {
-  if (!poolId || NEVER_QUARANTINE_POOLS.has(poolId)) return;
+  if (!poolId) return;
+  if (!scope && NEVER_QUARANTINE_POOLS.has(poolId)) return;
   const key = scope ? `${scope}:${poolId}` : poolId;
   quarantinedProxies.set(key, Date.now() + ttlMs);
 }
 
 export function isProxyQuarantined(poolId, scope = null) {
-  if (!poolId || NEVER_QUARANTINE_POOLS.has(poolId)) return false;
+  if (!poolId) return false;
+  if (!scope && NEVER_QUARANTINE_POOLS.has(poolId)) return false;
   const now = Date.now();
   const checkKey = (key) => {
     const expiresAt = quarantinedProxies.get(key);
