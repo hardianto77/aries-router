@@ -94,8 +94,9 @@ export const ERROR_RULES = [
   { provider: "freepi", text: "belongs to another freepi account", cooldownMs: 0, lock: false, retryOther: true },
   { provider: "freepi", text: "model_requires_credits", cooldownMs: 0, lock: false },
   { provider: "freepi", text: "daily_cap", cooldownMs: COOLDOWN.billing },
-  { provider: "freepi", text: "hourly_ceiling", backoff: true },
+  { provider: "freepi", text: "hourly_ceiling", cooldownMs: 120 * 1000 },
   { provider: "freepi", text: "insufficient_credits", cooldownMs: COOLDOWN.billing },
+  { text: "requests per minute limit reached", cooldownMs: 30 * 1000 },
   // This free-pi account has no vision. The 403 is about the shape of THIS request,
   // not the health of the token: locking the (single) account turned one image in a
   // prompt into a two-minute outage for the whole model. Fail the request, keep the

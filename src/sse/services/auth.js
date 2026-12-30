@@ -276,7 +276,6 @@ async function selectProviderCredentials(provider, excludeConnectionIds = null, 
         if (override.proxyPoolId && !["__none__", "__all__", "resi-gw-20188"].includes(override.proxyPoolId)) {
           preferredPoolIds.add(override.proxyPoolId);
         }
-        const isSharedRelay = (u = "") => /:(62000|42000)$/i.test(String(u).trim());
         const sortedPools = [...allPools]
           .filter(p => {
             if (!p.proxyUrl) return false;
@@ -288,17 +287,11 @@ async function selectProviderCredentials(provider, excludeConnectionIds = null, 
             return true;
           })
           .sort((a, b) => {
-            const la = a.latencyMs || 9999;
-            const lb = b.latencyMs || 9999;
-            const fa = la < 3500 ? 0 : 1;
-            const fb = lb < 3500 ? 0 : 1;
-            if (fa !== fb) return fa - fb;
             const pa = preferredPoolIds.has(a.id) ? 0 : 1;
             const pb = preferredPoolIds.has(b.id) ? 0 : 1;
             if (pa !== pb) return pa - pb;
-            const sa = isSharedRelay(a.proxyUrl) ? 1 : 0;
-            const sb = isSharedRelay(b.proxyUrl) ? 1 : 0;
-            if (sa !== sb) return sa - sb;
+            const la = a.latencyMs || 9999;
+            const lb = b.latencyMs || 9999;
             return la - lb;
           });
         const poolIds = sortedPools.map(p => p.id);
@@ -710,7 +703,6 @@ async function selectProviderCredentials(provider, excludeConnectionIds = null, 
         if (providerOverride?.proxyPoolId && !["__none__", "__all__", "resi-gw-20188"].includes(providerOverride.proxyPoolId)) {
           preferredPoolIds.add(providerOverride.proxyPoolId);
         }
-        const isSharedRelay = (u = "") => /:(62000|42000)$/i.test(String(u).trim());
         const validPools = allPools
           .filter((p) => p.proxyUrl && p.testStatus !== "error" && p.testStatus !== "degraded" && !isProxyUrlDead(p.proxyUrl))
           .sort((a, b) => {
@@ -719,17 +711,14 @@ async function selectProviderCredentials(provider, excludeConnectionIds = null, 
             if (pa !== pb) return pa - pb;
             const la = a.latencyMs || 9999;
             const lb = b.latencyMs || 9999;
-            const fa = la < 3500 ? 0 : 1;
-            const fb = lb < 3500 ? 0 : 1;
-            if (fa !== fb) return fa - fb;
-            return (isSharedRelay(a.proxyUrl) ? 1 : 0) - (isSharedRelay(b.proxyUrl) ? 1 : 0) || la - lb;
+            return la - lb;
           });
         const eligiblePools = validPools.filter((p) => !isProxyQuarantined(p.id, providerId) && !isProxyQuarantined(p.id));
         const activeList = eligiblePools.length > 0 ? eligiblePools : validPools;
 
         if (activeList.length > 0) {
-          const fastPools = activeList.filter((p) => (p.latencyMs || 9999) <= 2500);
-          const candidatePools = (fastPools.length >= 3 ? fastPools : activeList).slice(0, 20);
+          const fastPools = activeList.filter((p) => (p.latencyMs || 9999) <= 1500);
+          const candidatePools = (fastPools.length >= 4 ? fastPools : activeList).slice(0, 16);
           const poolIds = candidatePools.map((p) => p.id);
           const rotMode = (providerOverride.rotateStrategy && providerOverride.rotateStrategy !== "none") ? providerOverride.rotateStrategy : "round-robin";
           const pickedPoolId = pickProxyPoolId(poolIds, rotMode, providerId) || poolIds[0];

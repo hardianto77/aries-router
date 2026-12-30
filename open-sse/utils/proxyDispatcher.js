@@ -2,7 +2,7 @@ import dns from "node:dns";
 import { isIP } from "node:net";
 import { TLS_ECDH_CURVE } from "../config/tlsConfig.js";
 
-const LOCAL_DNS_TIMEOUT_MS = 5000;
+const LOCAL_DNS_TIMEOUT_MS = 2500;
 
 function dnsModeError() {
   return Object.assign(new Error("Invalid proxy DNS mode: use dns=local or dns=remote on a SOCKS5 URL"), {
@@ -42,9 +42,9 @@ export async function createProxyDispatcher(options) {
   // This allows aggressive pool rotation (trying 5-8 proxies) before Cloudflare 524 cuts the stream!
   const agentOptions = {
     ...options,
-    connect: { timeout: 3500, ecdhCurve: TLS_ECDH_CURVE },
+    connect: { timeout: 2500, ecdhCurve: TLS_ECDH_CURVE },
     requestTls: { ecdhCurve: TLS_ECDH_CURVE },
-    headersTimeout: 6000,
+    headersTimeout: 20000,
     maxHeaderSize: 64 * 1024,
   };
   if (modes[0] !== "local") return new ProxyAgent(agentOptions);
