@@ -92,6 +92,14 @@ const STREAM_INACTIVITY_TIMEOUT_MS = 60 * 1000; // 60s without chunk -> force ab
  */
 const IMAGE_PART_TYPES = new Set(["image_url", "image", "input_image", "image_base64", "image_file"]);
 
+function mapBudgetToFreePiEffort(budget) {
+  const n = Number(budget);
+  if (!Number.isFinite(n) || n <= 0) return "medium";
+  if (n >= 16384) return "high";
+  if (n >= 4096) return "medium";
+  return "low";
+}
+
 function normalizeReasoningParams(body) {
   if (!body || typeof body !== "object") return body;
   const out = { ...body };
@@ -99,13 +107,135 @@ function normalizeReasoningParams(body) {
   if (!out.reasoning_effort && nestedEffort) {
     out.reasoning_effort = nestedEffort;
   }
+  // Bridge Anthropic-style `thinking` and legacy budget/enable flags cleanly to reasoning_effort
+  // before BaseExecutor strips unsupported thinking_* keys.
+  const thinkingType = typeof out.thinking?.type === "string" ? out.thinking.type.trim().toLowerCase() : "";
+  if (thinkingType === "disabled" || out.enable_thinking === false) {
+    delete out.reasoning_effort;
+    delete out.reasoning;
+  } else if (!out.reasoning_effort) {
+    if (out.thinking && typeof out.thinking === "object") {
+      out.reasoning_effort = mapBudgetToFreePiEffort(out.thinking.budget_tokens);
+    } else if (Number.isFinite(Number(out.thinking_budget)) && Number(out.thinking_budget) > 0) {
+      out.reasoning_effort = mapBudgetToFreePiEffort(out.thinking_budget);
+    } else if (out.enable_thinking === true) {
+      out.reasoning_effort = "medium";
+    }
+  }
+  if ("thinking" in out) delete out.thinking;
+
   const effort = typeof out.reasoning_effort === "string" ? out.reasoning_effort.trim().toLowerCase() : "";
   if (effort === "none" || effort === "off" || effort === "disabled") {
     delete out.reasoning_effort;
+    delete out.reasoning;
   } else if (effort) {
     out.reasoning_effort = effort;
   }
   return out;
+}
+
+const VISION_CACHE_MAX = 128;
+const VISION_CACHE_TTL_MS = 15 * 60 * 1000;
+const FREEPI_VISION_BRIDGE_MODELS = ["particle", "hy4-flash", "qwen3.7-flash"];
+let localOcrModulePromise = null;
+
+function extractImageSrc(part) {
+  if (!part || typeof part !== "object") return null;
+  if (part.type === "image_url") {
+    const url = typeof part.image_url === "string" ? part.image_url : part.image_url?.url;
+    return typeof url === "string" && url.trim() ? url.trim() : null;
+  }
+  if (part.type === "input_image") {
+    const url = part.image_url?.url || part.image_url || part.url;
+    if (typeof url === "string" && url.trim()) return url.trim();
+    if (typeof part.b64_json === "string" && part.b64_json.trim()) {
+      return `data:image/png;base64,${part.b64_json.trim()}`;
+    }
+    return null;
+  }
+  if (part.type === "image") {
+    const src = part.source;
+    if (src?.type === "base64" && src.data) {
+      const media = src.media_type || "image/png";
+      return `data:${media};base64,${src.data}`;
+    }
+    if (src?.type === "url" && src.url) return String(src.url).trim();
+    if (typeof part.url === "string" && part.url.trim()) return part.url.trim();
+    return null;
+  }
+  if (part.type === "image_base64") {
+    const data = part.image_base64 || part.data;
+    if (typeof data === "string" && data.trim()) {
+      if (data.startsWith("data:")) return data.trim();
+      return `data:${part.media_type || "image/png"};base64,${data.trim()}`;
+    }
+    return null;
+  }
+  if (part.type === "image_file" && typeof part.url === "string" && part.url.trim()) {
+    return part.url.trim();
+  }
+  return null;
+}
+
+function hasImageParts(body) {
+  const checkParts = (parts) => {
+    if (!Array.isArray(parts)) return false;
+    for (const part of parts) {
+      if (!part || typeof part !== "object") continue;
+      if (IMAGE_PART_TYPES.has(part.type)) return true;
+      if (Array.isArray(part.content) && checkParts(part.content)) return true;
+    }
+    return false;
+  };
+  if (Array.isArray(body?.messages)) {
+    for (const msg of body.messages) {
+      if (Array.isArray(msg?.content) && checkParts(msg.content)) return true;
+    }
+  }
+  return false;
+}
+
+function getLatestUserHint(messages) {
+  if (!Array.isArray(messages)) return "";
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const msg = messages[i];
+    if (msg?.role !== "user") continue;
+    const text = typeof msg.content === "string"
+      ? msg.content
+      : Array.isArray(msg.content)
+        ? msg.content.filter((p) => p?.type === "text" && typeof p.text === "string").map((p) => p.text).join(" ")
+        : "";
+    const trimmed = text.trim();
+    if (trimmed) return trimmed.slice(0, 300);
+  }
+  return "";
+}
+
+async function extractWithLocalOcr(imageSrc, { log } = {}) {
+  try {
+    if (!imageSrc) return null;
+    let buffer = null;
+    let mimeType = "image/png";
+    if (imageSrc.startsWith("data:")) {
+      const m = imageSrc.match(/^data:([^;]+);base64,(.+)$/i);
+      if (m) {
+        mimeType = m[1] || "image/png";
+        buffer = Buffer.from(m[2], "base64");
+      }
+    }
+    if (!buffer) return null;
+    if (!localOcrModulePromise) {
+      localOcrModulePromise = import("../../src/lib/plugins/imageTextExtractor.js").catch(() => null);
+    }
+    const mod = await localOcrModulePromise;
+    if (typeof mod?.extractImageBuffer === "function") {
+      const extracted = await mod.extractImageBuffer(buffer, mimeType, log);
+      if (extracted && String(extracted).trim()) return String(extracted).trim();
+    }
+  } catch {
+    // Fail open to lightweight descriptor below
+  }
+  return null;
 }
 
 function stripImageParts(body) {
@@ -125,7 +255,7 @@ function stripImageParts(body) {
       content: kept.length ? kept : [{ type: "text", text: "[image omitted: this free-pi account has no vision]" }],
     };
   });
-  const outBody = dropped ? { ...body, messages: next } : { ...body, messages: next };
+  const outBody = { ...body, messages: next };
   if (Array.isArray(outBody.messages)) { const rep = repairToolSequence(outBody.messages); if (rep.changed) outBody.messages = rep.messages; }
   return { body: outBody, dropped };
 }
@@ -1095,16 +1225,252 @@ export class FreePiExecutor extends DefaultExecutor {
     return headers;
   }
 
-  async execute(params) {
-    if (isFreePiApiKeyConnection(params?.credentials)) {
-      return this.executeApiKeyRequest(params);
+  async extractWithFreePiVisionModel(imageSrc, hint, { credentials, proxyOptions, log, signal, skipQueueLock = false } = {}) {
+    if (!imageSrc || signal?.aborted) return null;
+    const hintKey = hint ? hint.slice(0, 120) : "";
+    const cache = (freepiState.visionBridgeCache ||= new Map());
+    const cacheKey = createHash("sha256").update(`${imageSrc}\n${hintKey}`).digest("base64url").slice(0, 28);
+    const cached = cache.get(cacheKey);
+    if (cached && Date.now() - cached.ts < VISION_CACHE_TTL_MS && cached.description) {
+      return { text: cached.description, method: "cache" };
     }
-    return this.executeOAuthCliRequest(params);
+
+    const promptLines = [
+      "Extract all visible text verbatim (OCR) and concisely describe the visual content, layout, colors, labels, numbers, diagrams, or code shown in this image.",
+      hint ? `Focus especially on details relevant to this request: ${hint}` : null,
+      "Respond directly and factually without extra commentary.",
+    ].filter(Boolean).join("\n");
+
+    const makeBody = (visionModel) => ({
+      model: visionModel,
+      messages: [
+        {
+          role: "user",
+          content: [
+            { type: "text", text: promptLines },
+            { type: "image_url", image_url: { url: imageSrc } },
+          ],
+        },
+      ],
+      reasoning_effort: "low",
+      max_tokens: 1024,
+      stream: false,
+    });
+
+    let description = null;
+    let method = null;
+    const cleanOAuthToken = typeof credentials?.accessToken === "string" ? credentials.accessToken.trim() : "";
+    const cleanApiKey = typeof credentials?.apiKey === "string" ? credentials.apiKey.trim() : "";
+
+    // Tier 1A: FreePI OAuth CLI native-vision models (particle is free_unlimited, 0 credits)
+    if (!isFreePiApiKeyConnection(credentials) && cleanOAuthToken) {
+      let releaseLock = () => Promise.resolve();
+      try {
+        if (!skipQueueLock) {
+          releaseLock = await acquireFreePiQueueLock(cleanOAuthToken, signal);
+        }
+        const sessionId = getSessionId(cleanOAuthToken);
+        for (const visionModel of FREEPI_VISION_BRIDGE_MODELS) {
+          if (signal?.aborted) break;
+          const payload = makeBody(visionModel);
+          await attachAdTurn(cleanOAuthToken, sessionId, payload, proxyOptions);
+          const adEntry = adTokenMap.get(tokenKey(cleanOAuthToken));
+          const headers = {
+            Authorization: `Bearer ${cleanOAuthToken}`,
+            "Content-Type": "application/json",
+            "x-client-version": cliVersion,
+            "x-session-id": sessionId,
+            "x-turn-id": adEntry?.turnId || randomUUID(),
+          };
+          if (adEntry?.token) headers[AD_TOKEN_HEADER] = adEntry.token;
+
+          const reqSignal = signal
+            ? AbortSignal.any([signal, AbortSignal.timeout(25000)])
+            : AbortSignal.timeout(25000);
+          const res = await proxyAwareFetch(
+            "https://api.freepi.ai/v1/chat/completions",
+            {
+              method: "POST",
+              headers,
+              body: JSON.stringify(payload),
+              signal: reqSignal,
+            },
+            proxyOptions,
+          ).catch(() => null);
+          if (res?.ok) {
+            const json = await res.json().catch(() => null);
+            const msgContent = json?.choices?.[0]?.message?.content;
+            const extracted = typeof msgContent === "string"
+              ? msgContent.trim()
+              : Array.isArray(msgContent)
+                ? msgContent.filter((p) => p?.type === "text" && p.text).map((p) => p.text).join("\n").trim()
+                : "";
+            if (extracted) {
+              description = extracted;
+              method = `freepi-vision:${visionModel}`;
+              break;
+            }
+          }
+        }
+      } catch (err) {
+        log?.warn?.("FREEPI", `Tier 1 OAuth vision bridge error: ${err?.message || err}`);
+      } finally {
+        await releaseLock().catch(() => {});
+      }
+    }
+
+    // Tier 1B: FreePI Inference API-key vision lane (parallel, no queue lock needed)
+    if (!description && cleanApiKey) {
+      try {
+        const payload = makeBody(FREEPI_INFERENCE_DEFAULT_MODEL);
+        const reqSignal = signal
+          ? AbortSignal.any([signal, AbortSignal.timeout(25000)])
+          : AbortSignal.timeout(25000);
+        const res = await proxyAwareFetch(
+          FREEPI_INFERENCE_CHAT_URL,
+          {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${cleanApiKey}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify(payload),
+            signal: reqSignal,
+          },
+          proxyOptions,
+        ).catch(() => null);
+        if (res?.ok) {
+          const json = await res.json().catch(() => null);
+          const extracted = typeof json?.choices?.[0]?.message?.content === "string"
+            ? json.choices[0].message.content.trim()
+            : "";
+          if (extracted) {
+            description = extracted;
+            method = `freepi-apikey:${FREEPI_INFERENCE_DEFAULT_MODEL}`;
+          }
+        }
+      } catch (err) {
+        log?.warn?.("FREEPI", `Tier 1 API-key vision bridge error: ${err?.message || err}`);
+      }
+    }
+
+    // Tier 2: Local sharp + Tesseract OCR fallback
+    if (!description) {
+      const ocrText = await extractWithLocalOcr(imageSrc, { log });
+      if (ocrText) {
+        description = ocrText;
+        method = "local-ocr";
+      }
+    }
+
+    if (description) {
+      cache.set(cacheKey, { description, ts: Date.now() });
+      while (cache.size > VISION_CACHE_MAX) {
+        const oldest = cache.keys().next().value;
+        if (oldest === undefined) break;
+        cache.delete(oldest);
+      }
+      return { text: description, method };
+    }
+    return null;
+  }
+
+  async bridgeFreePiVisionBody(body, { model, credentials, proxyOptions, log, signal, skipQueueLock = false } = {}) {
+    if (!hasImageParts(body)) return { body, bridgedCount: 0, method: null };
+    const hint = getLatestUserHint(body.messages);
+    let imageCounter = 0;
+    const methods = new Set();
+
+    const transformParts = async (parts) => {
+      if (!Array.isArray(parts)) return parts;
+      const out = [];
+      for (const part of parts) {
+        if (part && IMAGE_PART_TYPES.has(part.type)) {
+          imageCounter += 1;
+          const idx = imageCounter;
+          const src = extractImageSrc(part);
+          const res = src
+            ? await this.extractWithFreePiVisionModel(src, hint, {
+                credentials,
+                proxyOptions,
+                log,
+                signal,
+                skipQueueLock,
+              })
+            : null;
+          if (res?.method) methods.add(res.method);
+          const summary = res?.text
+            ? `[Image #${idx} Vision & OCR Context]:\n${res.text}`
+            : `[Image #${idx}]: Attached image (${src?.startsWith("data:") ? "embedded raster" : src || "image"})`;
+          out.push({ type: "text", text: summary });
+        } else if (part && Array.isArray(part.content)) {
+          out.push({ ...part, content: await transformParts(part.content) });
+        } else {
+          out.push(part);
+        }
+      }
+      return out;
+    };
+
+    const nextMessages = [];
+    for (const msg of body.messages || []) {
+      if (msg && Array.isArray(msg.content)) {
+        nextMessages.push({ ...msg, content: await transformParts(msg.content) });
+      } else {
+        nextMessages.push(msg);
+      }
+    }
+    const nextBody = { ...body, messages: nextMessages };
+    if (imageCounter > 0) {
+      log?.info?.("FREEPI", `Bridged ${imageCounter} image(s) for ${model || "freepi"} via ${Array.from(methods).join("+") || "descriptor"}`);
+    }
+    return { body: nextBody, bridgedCount: imageCounter, method: Array.from(methods).join("+") || null };
+  }
+
+  async execute(params) {
+    let execParams = params;
+    if (!isFreePiNativeVisionModel(params?.model) && hasImageParts(params?.body)) {
+      const { body: bridgedBody } = await this.bridgeFreePiVisionBody(params.body, {
+        model: params.model,
+        credentials: params.credentials,
+        proxyOptions: params.proxyOptions,
+        log: params.log,
+        signal: params.signal,
+      });
+      execParams = { ...params, body: bridgedBody };
+    }
+    if (isFreePiApiKeyConnection(execParams?.credentials)) {
+      return this.executeApiKeyRequest(execParams);
+    }
+    return this.executeOAuthCliRequest(execParams);
   }
 
   /** Standard parallel-safe OpenAI Chat Completions path (`https://inference.freepi.ai/v1`). */
   async executeApiKeyRequest(params) {
-    return super.execute(params);
+    let result = await super.execute(params);
+    if (result?.response?.status === 403 && hasImageParts(params?.body)) {
+      try {
+        const text = await result.response.clone().text();
+        if (/image_input_not_allowed/i.test(text)) {
+          const { body: bridgedBody, bridgedCount } = await this.bridgeFreePiVisionBody(params.body, {
+            model: params.model,
+            credentials: params.credentials,
+            proxyOptions: params.proxyOptions,
+            log: params.log,
+            signal: params.signal,
+          });
+          if (bridgedCount > 0) {
+            result = await super.execute({ ...params, body: bridgedBody });
+          } else {
+            const { body: strippedBody, dropped } = stripImageParts(params.body);
+            if (dropped > 0) result = await super.execute({ ...params, body: strippedBody });
+          }
+        }
+      } catch {
+        // Fall through to original result
+      }
+    }
+    return result;
   }
 
   /** Legacy FreePI OAuth CLI path (`https://api.freepi.ai`) with 1-concurrency lock + ad handshake. */
@@ -1229,10 +1595,23 @@ export class FreePiExecutor extends DefaultExecutor {
             await attachAdTurn(cleanToken, sessionId, params.body, proxyOptions);
             result = await super.execute(params);
           } else if (/image_input_not_allowed/i.test(text)) {
-            const { body: strippedBody, dropped } = stripImageParts(params.body);
-            if (dropped > 0) {
-              log?.warn?.("FREEPI", `Upstream rejected image input on ${params.model}, retrying once with ${dropped} image part(s) stripped`);
-              result = await super.execute({ ...params, body: strippedBody });
+            const { body: bridgedBody, bridgedCount } = await this.bridgeFreePiVisionBody(params.body, {
+              model: params.model,
+              credentials: params.credentials,
+              proxyOptions: params.proxyOptions,
+              log,
+              signal,
+              skipQueueLock: true,
+            });
+            if (bridgedCount > 0 && !hasImageParts(bridgedBody)) {
+              log?.warn?.("FREEPI", `Upstream rejected image input on ${params.model}, retrying once with ${bridgedCount} bridged image(s)`);
+              result = await super.execute({ ...params, body: bridgedBody });
+            } else {
+              const { body: strippedBody, dropped } = stripImageParts(params.body);
+              if (dropped > 0) {
+                log?.warn?.("FREEPI", `Upstream rejected image input on ${params.model}, retrying once with ${dropped} image part(s) stripped`);
+                result = await super.execute({ ...params, body: strippedBody });
+              }
             }
           } else if (PIN_MISMATCH_RE.test(text)) {
             log?.warn?.("FREEPI", "Rejected: Conversation belongs to another FreePI account. New conversation required.");

@@ -23,6 +23,8 @@ import {
 } from "@/shared/constants/providers";
 import { PROVIDER_ID_TO_ALIAS } from "@/shared/constants/models";
 import { PROVIDER_MODELS } from "open-sse/config/providerModels.js";
+import { getCapabilitiesForModel } from "open-sse/providers/capabilities.js";
+import { FILTERS } from "@/app/api/providers/suggested-models/filters.js";
 import { resolveKiroModels } from "open-sse/services/kiroModels.js";
 import { resolveKimchiModels } from "open-sse/services/kimchiModels.js";
 import { resolveQoderModels, routableQoderModels } from "open-sse/services/qoderModels.js";
@@ -65,7 +67,40 @@ function resolveQoderLiveModels(conn, provider) {
   });
 }
 
+async function resolveFreePiLiveModels() {
+  const res = await fetch("https://api.freepi.ai/client-version", {
+    headers: { Accept: "application/json" },
+    signal: AbortSignal.timeout(COMPATIBLE_FETCH_TIMEOUT_MS),
+  });
+  if (!res.ok) return null;
+  const data = await res.json();
+  const raw = Array.isArray(data?.models) ? data.models : [];
+  if (!raw.length) return null;
+  const mapped = FILTERS.freepi(raw).map((m) => {
+    const baseCaps = getCapabilitiesForModel("freepi", m.id);
+    const contextWindow = Number.isFinite(m.contextLength) ? m.contextLength : baseCaps.contextWindow;
+    const maxOutput = Number.isFinite(m.maxOutput) ? m.maxOutput : baseCaps.maxOutput;
+    return {
+      id: m.id,
+      name: m.name,
+      isFree: Boolean(m.isFree),
+      access: m.access || null,
+      capabilities: {
+        ...baseCaps,
+        vision: true,
+        reasoning: true,
+        contextWindow,
+        maxOutput,
+      },
+      contextLength: contextWindow,
+      maxOutput,
+    };
+  });
+  return mapped.length ? { models: mapped } : null;
+}
+
 const LIVE_MODEL_RESOLVERS = {
+  freepi: async () => resolveFreePiLiveModels(),
   kiro: async (conn) => {
     const result = await resolveKiroModels({
       accessToken: conn.accessToken,

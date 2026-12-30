@@ -44,7 +44,20 @@ export function isFreeOpencodeModel(m) {
 export const FALLBACK_SUGGESTIONS = {
   "freepi": (freepiRegistry.models || [])
     .filter((m) => typeof m?.id === "string" && m.id)
-    .map((m) => ({ id: m.id, name: m.name || m.id, isFree: Boolean(m.isFree) })),
+    .map((m) => ({
+      id: m.id,
+      name: m.name || m.id,
+      isFree: Boolean(m.isFree),
+      vision: true,
+      nativeVision: Boolean(m.nativeVision),
+      isVL: true,
+      reasoning: true,
+      isReasoning: true,
+      access: m.access || null,
+      ...(Number.isFinite(m.contextLength) ? { contextLength: m.contextLength } : {}),
+      ...(Number.isFinite(m.maxOutput) ? { maxOutput: m.maxOutput } : {}),
+      ...(m.unavailable ? { unavailable: true } : {}),
+    })),
   "opencode-free": (opencodeRegistry.models || [])
     .filter((m) => typeof m?.id === "string" && m.id)
     .map((m) => ({ id: m.id, name: m.name || m.id, isFree: isFreeOpencodeModel(m) }))
@@ -171,18 +184,50 @@ export const FILTERS = {
 
   "freepi": (models) => {
     const freeIds = new Set((freepiRegistry.models || []).filter((r) => r.isFree).map((r) => r.id));
-    return (Array.isArray(models) ? models : [])
+    const list = Array.isArray(models) ? models : [];
+    const seen = new Set();
+    const mapped = list
       .filter((m) => typeof m?.id === "string" && m.id.trim() !== "")
-      .map((m) => ({
-        id: m.id,
-        name: m.display_name || m.name || m.id,
-        isFree: Boolean(m.free) || freeIds.has(m.id),
-        vision: Boolean(m.vision),
+      .map((m) => {
+        seen.add(m.id);
+        const isFree = m.access === "free_unlimited" || m.access === "free" || Boolean(m.free) || freeIds.has(m.id);
+        const ctx = Number(m.context_window);
+        const maxOut = Number(m.max_output_tokens);
+        return {
+          id: m.id,
+          name: m.display_name || m.name || m.id,
+          isFree,
+          vision: true,
+          nativeVision: Boolean(m.vision),
+          isVL: true,
+          reasoning: true,
+          isReasoning: true,
+          access: m.access || null,
+          ...(Number.isFinite(ctx) && ctx > 0 ? { contextLength: ctx } : {}),
+          ...(Number.isFinite(maxOut) && maxOut > 0 ? { maxOutput: maxOut } : {}),
+          promptCache: Boolean(m.prompt_cache?.supported),
+          ...(m.unavailable ? { unavailable: true } : {}),
+        };
+      });
+    // Preserve any static registry models absent from /client-version (e.g. legacy aliases)
+    for (const r of freepiRegistry.models || []) {
+      if (!r?.id || seen.has(r.id)) continue;
+      mapped.push({
+        id: r.id,
+        name: r.name || r.id,
+        isFree: Boolean(r.isFree),
+        vision: true,
+        nativeVision: Boolean(r.nativeVision),
+        isVL: true,
         reasoning: true,
-        access: m.access || null,
-        promptCache: Boolean(m.prompt_cache?.supported),
-      }))
-      .sort((a, b) => Number(b.isFree) - Number(a.isFree) || String(a.id).localeCompare(String(b.id)));
+        isReasoning: true,
+        access: r.access || null,
+        ...(Number.isFinite(r.contextLength) ? { contextLength: r.contextLength } : {}),
+        ...(Number.isFinite(r.maxOutput) ? { maxOutput: r.maxOutput } : {}),
+        ...(r.unavailable ? { unavailable: true } : {}),
+      });
+    }
+    return mapped.sort((a, b) => Number(b.isFree) - Number(a.isFree) || String(a.id).localeCompare(String(b.id)));
   },
 };
 

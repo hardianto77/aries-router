@@ -448,6 +448,15 @@ export async function buildModelsList(kindFilter, options = {}) {
         // context_length must not fall back to guessing the window from the name.
         if (Number.isFinite(comboCaps.contextWindow)) entry.context_length = comboCaps.contextWindow;
         if (Number.isFinite(comboCaps.maxOutput)) entry.max_completion_tokens = comboCaps.maxOutput;
+        if (comboCaps.reasoning) {
+          const firstRef = Array.isArray(combo.models) && combo.models.length > 0 ? combo.models[0] : "";
+          const refSlash = typeof firstRef === "string" ? firstRef.indexOf("/") : -1;
+          const refProvider = refSlash !== -1 ? firstRef.slice(0, refSlash) : null;
+          const comboThinking = getThinkingLevels(refProvider, combo.name, comboCaps);
+          if (Array.isArray(comboThinking) && comboThinking.length > 0) {
+            entry.thinking_levels = comboThinking;
+          }
+        }
       }
     }
     models.push(entry);

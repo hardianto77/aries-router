@@ -1066,6 +1066,17 @@ function finalizeProviderCapabilities(caps, provider) {
       tools: true,
     };
   }
+  if (provider === "freepi" || provider === "fp" || provider === "free-pi") {
+    return {
+      ...caps,
+      tools: true,
+      vision: true,
+      reasoning: true,
+      thinkingFormat: caps.thinkingFormat || "openai",
+      thinkingEffortSupported: true,
+      thinkingCanDisable: true,
+    };
+  }
   return caps;
 }
 
@@ -1127,16 +1138,22 @@ export function getCapabilitiesForModel(provider, model, catalogProvider = provi
   }
 
   if (provider === "freepi" || provider === "fp" || provider === "free-pi") {
+    const normalizedId = normalizeFreePiModelId(baseModel);
+    const nativeVision = isFreePiNativeVisionModel(normalizedId);
+    const limits = FREEPI_MODEL_LIMITS[normalizedId];
     return finalizeProviderCapabilities({
       ...DEFAULT_CAPABILITIES,
       tools: true,
-      vision: isFreePiNativeVisionModel(baseModel),
+      // Native FreePI vision models accept image parts directly; text-only Free & Pro
+      // models are automatically bridged via FreePI vision + local OCR in freepi executor.
+      vision: true,
+      visionBridge: !nativeVision,
       reasoning: true,
       thinkingFormat: "openai",
       thinkingEffortSupported: true,
       thinkingCanDisable: true,
-      contextWindow: 850000,
-      maxOutput: 65536,
+      contextWindow: limits?.contextWindow ?? 850000,
+      maxOutput: limits?.maxOutput ?? 65536,
     }, provider);
   }
 
@@ -1194,6 +1211,8 @@ export function isGemini4Model(model) {
 
 export const FREEPI_NATIVE_VISION_MODELS = new Set([
   "particle",
+  "deepseek-v4.1-flash",
+  "deepseek-v4.1-flash-1017-ultrafast",
   "glm-5.3-flash",
   "claude-opus-5.6",
   "claude-sonnet-5.6",
@@ -1213,8 +1232,42 @@ export const FREEPI_NATIVE_VISION_MODELS = new Set([
   "qwen4-35b-a3b",
 ]);
 
+// Context & output limits synced from https://api.freepi.ai/client-version
+export const FREEPI_MODEL_LIMITS = {
+  "particle": { contextWindow: 850000, maxOutput: 65536 },
+  "deepseek-v4.1-flash": { contextWindow: 1048576, maxOutput: 32768 },
+  "glm-5.3-flash": { contextWindow: 1048576, maxOutput: 131072 },
+  "amazon-ergo-1.0": { contextWindow: 1048576, maxOutput: 131072 },
+  "claude-opus-5.6": { contextWindow: 1000000, maxOutput: 128000 },
+  "claude-sonnet-5.6": { contextWindow: 1000000, maxOutput: 128000 },
+  "gemini-4-carbon": { contextWindow: 1048576, maxOutput: 32768 },
+  "gemini-4-hydrogen": { contextWindow: 1048576, maxOutput: 65536 },
+  "gemini-4-neon": { contextWindow: 1048576, maxOutput: 65536 },
+  "glm-5.4": { contextWindow: 1048576, maxOutput: 131072 },
+  "gpt-6.2-astra": { contextWindow: 231000, maxOutput: 128000 },
+  "gpt-6.3-astra": { contextWindow: 1050000, maxOutput: 128000 },
+  "gpt-oss-20b": { contextWindow: 131072, maxOutput: 32768 },
+  "hy4-flash": { contextWindow: 1048576, maxOutput: 32768 },
+  "inkling-2-mini": { contextWindow: 1048576, maxOutput: 65536 },
+  "kimi-k3.1-pro": { contextWindow: 1048576, maxOutput: 943718 },
+  "ling-3.1-flash": { contextWindow: 1048576, maxOutput: 262144 },
+  "mimo-v2.6-flash": { contextWindow: 1048576, maxOutput: 131072 },
+  "mistral-5-flash": { contextWindow: 1048576, maxOutput: 262144 },
+  "mistral-5-nano": { contextWindow: 1048576, maxOutput: 262144 },
+  "qwen3.5-35b-darkbloom": { contextWindow: 262144, maxOutput: 32768 },
+  "qwen3.7-flash": { contextWindow: 217000, maxOutput: 131072 },
+  "qwen4-35b-a3b": { contextWindow: 1048576, maxOutput: 32768 },
+  "solar-mini-4": { contextWindow: 524288, maxOutput: 131072 },
+  "solar-pro-4": { contextWindow: 524288, maxOutput: 131072 },
+};
+
 export function normalizeFreePiModelId(model) {
-  return String(model || "").trim().toLowerCase().replace(/^(?:freepi|fp|free-pi)\//, "").replace(/:free$/, "");
+  return String(model || "")
+    .trim()
+    .toLowerCase()
+    .replace(/^(?:freepi|fp|free-pi)\//, "")
+    .replace(/\([^()]+\)\s*$/, "")
+    .replace(/:free$/, "");
 }
 
 export function isFreePiNativeVisionModel(model) {

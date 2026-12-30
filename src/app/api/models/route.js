@@ -99,14 +99,17 @@ export async function GET() {
     // Free no-auth providers publish a live catalogue (OpenCode Free moves weekly).
     // Registry entries above are curated, so anything upstream adds is merged in
     // here; without this the picker would only ever show what the build captured.
-    const liveFree = await Promise.all(
+    const liveCatalogEntries = await Promise.all(
       Object.entries(FREE_PROVIDER_REGISTRY)
-        .filter(([, p]) => p.noAuth && !p.hidden && p.modelsFetcher)
-        .map(async ([id, p]) => [p.alias || id, p.modelsFetcher, await fetchSuggestedModelsServer(p.modelsFetcher)])
+        .filter(([id, p]) => !p.hidden && p.modelsFetcher && (p.noAuth || id === "freepi"))
+        .map(async ([id, p]) => [id, p.alias || id, await fetchSuggestedModelsServer(p.modelsFetcher)])
     );
     const addedLive = [];
-    for (const [alias, , liveModels] of liveFree) {
-      for (const live of onlyFree(liveModels)) {
+    for (const [id, alias, liveModels] of liveCatalogEntries) {
+      // FreePI bridges both Free and Pro live catalog models; noAuth free providers keep onlyFree().
+      const selected = id === "freepi" ? (Array.isArray(liveModels) ? liveModels : []) : onlyFree(liveModels);
+      for (const live of selected) {
+        if (!live?.id) continue;
         const fullModel = `${alias}/${live.id}`;
         if (seenFull.has(fullModel)) continue;
         seenFull.add(fullModel);
@@ -115,8 +118,8 @@ export async function GET() {
           vision: c.vision,
           search: c.search,
           reasoning: c.reasoning,
-          contextWindow: c.contextWindow ?? live.contextLength,
-          maxOutput: c.maxOutput,
+          contextWindow: live.contextLength ?? c.contextWindow,
+          maxOutput: live.maxOutput ?? c.maxOutput,
         };
         const pluginMarks = applyPluginMarks(caps, [fullModel, live.id]);
         const entry = {
@@ -127,7 +130,7 @@ export async function GET() {
           routedModel: fullModel,
           alias: modelAliases[fullModel] || live.id,
           caps,
-        pluginMarks,
+          pluginMarks,
           liveSuggested: true,
         };
         models.push(entry);
