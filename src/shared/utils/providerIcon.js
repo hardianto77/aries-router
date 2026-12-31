@@ -43,6 +43,18 @@ const ICON_ALIASES = {
   "gpt-me": "openai",
   adcode: "adcode.svg",
   adc: "adcode.svg",
+  malibu: "malibu.svg",
+  ml: "malibu.svg",
+  "malibu-ai": "malibu.svg",
+  "pi-malibu": "malibu.svg",
+  openference: "openference.svg",
+  of: "openference.svg",
+  "openference-ai": "openference.svg",
+  "openference-pi": "openference.svg",
+  orcarouter: "orcarouter.svg",
+  or: "orcarouter.svg",
+  orca: "orcarouter.svg",
+  "orca-router": "orcarouter.svg",
 };
 
 const TYPE_PREFIX_ALIASES = {

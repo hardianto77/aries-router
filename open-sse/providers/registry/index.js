@@ -153,6 +153,9 @@ import p162 from "./desearch.js";
 import p163 from "./google-ai-plan.js";
 import p164 from "./chatgpt.js";
 import p165 from "./adcode.js";
+import p166 from "./malibu.js";
+import p167 from "./openference.js";
+import p168 from "./orcarouter.js";
 
 export default [
   p0,
@@ -310,4 +313,7 @@ export default [
   p163,
   p164,
   p165,
+  p166,
+  p167,
+  p168,
 ];

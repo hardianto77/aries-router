@@ -254,6 +254,39 @@ export const NOUS_CONFIG = {
   scope: "inference:invoke inference:mint_agent_key",
 };
 
+// Malibu AI — OAuth Device Code flow minting long-lived mp_* API key
+export const MALIBU_CONFIG = {
+  baseUrl: "https://api.malibu.tech/v1",
+  connectUrl: "https://malibu.tech/console/connect",
+  deviceCodeUrl: "https://api.malibu.tech/v1/auth/device/start",
+  tokenUrl: "https://api.malibu.tech/v1/auth/device/poll",
+  usageUrl: "https://api.malibu.tech/v1/usage",
+};
+
+// Openference — OAuth 2.0 Device Code flow (OIDC + offline_access JWT refresh)
+export const OPENFERENCE_CONFIG = {
+  clientId: "openference-pi",
+  portalBaseUrl: "https://openference.com",
+  deviceCodeUrl: "https://openference.com/oauth/device",
+  tokenUrl: "https://openference.com/oauth/token",
+  userinfoUrl: "https://openference.com/api/user/me",
+  inferenceBaseUrl: "https://api.openference.com/v1",
+  scope: "openid model:invoke offline_access",
+  userAgent: "pi/openference",
+};
+
+// OrcaRouter — OAuth 2.0 Device Code flow (scope: api)
+export const ORCAROUTER_CONFIG = {
+  clientId: "aries-router",
+  portalBaseUrl: "https://www.orcarouter.ai",
+  deviceCodeUrl: "https://www.orcarouter.ai/api/v1/auth/device/code",
+  tokenUrl: "https://www.orcarouter.ai/api/v1/auth/device/token",
+  keyInfoUrl: "https://www.orcarouter.ai/api/v1/auth/key",
+  creditsUrl: "https://www.orcarouter.ai/api/v1/credits",
+  inferenceBaseUrl: "https://api.orcarouter.ai/v1",
+  scope: "api",
+};
+
 // OAuth timeout (5 minutes)
 export const OAUTH_TIMEOUT = 300000;
 
@@ -285,4 +318,7 @@ export const PROVIDERS = {
   GLM: "glm",
   ZED: "zed",
   NOUS: "nous",
+  MALIBU: "malibu",
+  OPENFERENCE: "openference",
+  ORCAROUTER: "orcarouter",
 };

@@ -1,0 +1,77 @@
+import {
+  MALIBU_CHAT_COMPLETIONS_URL,
+  MALIBU_CONNECT_URL,
+  MALIBU_DEVICE_POLL_URL,
+  MALIBU_DEVICE_START_URL,
+  MALIBU_MODELS_URL,
+  MALIBU_PORTAL_BASE_URL,
+} from "../../services/malibu.js";
+
+const malibu = {
+  id: "malibu",
+  priority: 64,
+  hasFree: true,
+  alias: "ml",
+  aliases: ["malibu-ai", "pi-malibu"],
+  uiAlias: "ml",
+  display: {
+    name: "Malibu AI",
+    icon: "bolt",
+    color: "#0EA5E9",
+    textIcon: "ML",
+    website: MALIBU_PORTAL_BASE_URL,
+    notice: {
+      text: "Connect with OAuth Device Code (1M free tokens/day on glm-5.3-flash-uncensored + -free models, no card required) or a Malibu API key.",
+      signupUrl: MALIBU_PORTAL_BASE_URL,
+      apiKeyUrl: MALIBU_CONNECT_URL,
+    },
+  },
+  category: "freeTier",
+  authType: "oauth",
+  authModes: ["oauth", "apikey"],
+  hasOAuth: true,
+  transport: {
+    baseUrl: MALIBU_CHAT_COMPLETIONS_URL,
+    format: "openai",
+    thinkingFormat: "openai",
+    auth: {
+      combined: true,
+      header: "Authorization",
+      scheme: "bearer",
+    },
+  },
+  oauth: {
+    portalBaseUrl: MALIBU_PORTAL_BASE_URL,
+    connectUrl: MALIBU_CONNECT_URL,
+    deviceCodeUrl: MALIBU_DEVICE_START_URL,
+    tokenUrl: MALIBU_DEVICE_POLL_URL,
+  },
+  models: [
+    { id: "glm-5.3-flash-uncensored", name: "GLM 5.3 Flash Uncensored (1M/day Free)", contextLength: 200000, maxOutput: 131072, isFree: true, reasoning: true, vision: false },
+    { id: "deepseek-v4.1-flash-1214-free", name: "DeepSeek V4.1 Flash 1214 (Free)", contextLength: 131072, maxOutput: 65536, isFree: true, reasoning: true, vision: true },
+    { id: "deepseek-v4.1-flash-1214-uncensored-free", name: "DeepSeek V4.1 Flash 1214 Uncensored (Free)", contextLength: 131072, maxOutput: 65536, isFree: true, reasoning: true, vision: true },
+    { id: "gpt-6-luna-free", name: "GPT-6 Luna (Free)", contextLength: 131072, maxOutput: 32768, isFree: true, reasoning: true, vision: false },
+    { id: "deepseek-v4.1-flash", name: "DeepSeek V4.1 Flash", contextLength: 1048576, maxOutput: 131072, isFree: false, reasoning: true, vision: false },
+    { id: "deepseek-v4.1-flash-1214", name: "DeepSeek V4.1 Flash 1214", contextLength: 1048576, maxOutput: 131072, isFree: false, reasoning: true, vision: true },
+    { id: "deepseek-v4.1-flash-1214-uncensored", name: "DeepSeek V4.1 Flash 1214 Uncensored", contextLength: 1048576, maxOutput: 131072, isFree: false, reasoning: true, vision: true },
+    { id: "deepseek-v4.1-flash-uncensored", name: "DeepSeek V4.1 Flash Uncensored", contextLength: 1048576, maxOutput: 131072, isFree: false, reasoning: true, vision: true },
+    { id: "deepseek-v4-pro-0813", name: "DeepSeek V4 Pro 0813", contextLength: 1048576, maxOutput: 131072, isFree: false, reasoning: true, vision: false },
+    { id: "glm-5.3-flash", name: "GLM 5.3 Flash", contextLength: 1000000, maxOutput: 131072, isFree: false, reasoning: true, vision: false },
+    { id: "glm-5.3-flashx", name: "GLM 5.3 FlashX", contextLength: 1000000, maxOutput: 131072, isFree: false, reasoning: true, vision: false },
+    { id: "glm-5.3", name: "GLM 5.3", contextLength: 1000000, maxOutput: 131072, isFree: false, reasoning: true, vision: false },
+    { id: "glm-5.4", name: "GLM 5.4", contextLength: 1000000, maxOutput: 131072, isFree: false, reasoning: true, vision: false },
+    { id: "glm-5.4-uncensored", name: "GLM 5.4 Uncensored", contextLength: 1048576, maxOutput: 131072, isFree: false, reasoning: true, vision: false },
+    { id: "kimi-k3", name: "Kimi K3", contextLength: 1000000, maxOutput: 131072, isFree: false, reasoning: true, vision: true },
+    { id: "kimi-k3.1-pro", name: "Kimi K3.1 Pro", contextLength: 1048576, maxOutput: 131072, isFree: false, reasoning: true, vision: true },
+    { id: "kimi-k3.1-pro-highspeed", name: "Kimi K3.1 Pro Highspeed", contextLength: 1048576, maxOutput: 131072, isFree: false, reasoning: true, vision: true },
+    { id: "kimi-k3.1-pro-uncensored", name: "Kimi K3.1 Pro Uncensored", contextLength: 1048576, maxOutput: 131072, isFree: false, reasoning: true, vision: true },
+  ],
+  serviceKinds: ["llm", "imageToText"],
+  modelsFetcher: { url: MALIBU_MODELS_URL, type: "malibu" },
+  passthroughModels: true,
+  features: {
+    usage: true,
+  },
+};
+
+export default malibu;

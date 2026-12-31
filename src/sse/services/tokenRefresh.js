@@ -21,6 +21,7 @@ import {
   getAllAccessTokens as _getAllAccessTokens,
   refreshKiroToken as _refreshKiroToken,
   refreshNousToken as _refreshNousToken,
+  refreshOpenferenceToken as _refreshOpenferenceToken,
   getRefreshLeadMs as _getRefreshLeadMs
 } from "open-sse/services/tokenRefresh.js";
 import {
@@ -62,6 +63,9 @@ export const refreshKiroToken = (refreshToken, providerSpecificData) =>
 
 export const refreshNousToken = (refreshToken) =>
   _refreshNousToken(refreshToken, log);
+
+export const refreshOpenferenceToken = (refreshToken) =>
+  _refreshOpenferenceToken(refreshToken, log);
 
 export const getAccessToken = (provider, credentials) =>
   _getAccessToken(provider, credentials, log);

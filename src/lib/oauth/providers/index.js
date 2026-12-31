@@ -35,6 +35,9 @@ import zcode from "./zcode.js";
 import minimaxCode from "./minimax-code.js";
 import minimaxCodeGlobal from "./minimax-code-global.js";
 import nous from "./nous.js";
+import malibu from "./malibu.js";
+import openference from "./openference.js";
+import orcarouter from "./orcarouter.js";
 import freepi from "./freepi.js";
 import jetbrains from "./jetbrains.js";
 import opencodeConsole from "./opencode-console.js";
@@ -72,6 +75,9 @@ const PROVIDERS = {
   "minimax-code": minimaxCode,
   "minimax-code-global": minimaxCodeGlobal,
   nous,
+  malibu,
+  openference,
+  orcarouter,
   freepi,
   jetbrains,
   // Go and Zen bill through the same OpenCode Console account.

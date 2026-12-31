@@ -26,6 +26,21 @@ import {
   getNousApiKeyValidationError,
   isNousApiKeyAccepted,
 } from "open-sse/services/nous.js";
+import {
+  createMalibuApiKeyProbe,
+  getMalibuApiKeyValidationError,
+  isMalibuApiKeyAccepted,
+} from "open-sse/services/malibu.js";
+import {
+  createOpenferenceProbe,
+  getOpenferenceValidationError,
+  isOpenferenceCredentialAccepted,
+} from "open-sse/services/openference.js";
+import {
+  createOrcarouterProbe,
+  getOrcarouterValidationError,
+  isOrcarouterCredentialAccepted,
+} from "open-sse/services/orcarouter.js";
 import { normalizeProviderId } from "@/lib/providerNormalization";
 import { createKimiApiKeyProbe, isKimiApiKeyAccepted } from "open-sse/services/kimi.js";
 import { proxyAwareFetch } from "open-sse/utils/proxyFetch.js";
@@ -337,6 +352,36 @@ export async function POST(request) {
           break;
 
 
+        case "malibu": {
+          const probe = createMalibuApiKeyProbe(apiKey);
+          const res = await fetch(probe.url, {
+            ...probe.options,
+            signal: AbortSignal.timeout(8000),
+          });
+          isValid = isMalibuApiKeyAccepted(res.status);
+          if (!isValid) error = getMalibuApiKeyValidationError(res.status);
+          break;
+        }
+        case "openference": {
+          const probe = createOpenferenceProbe(apiKey);
+          const res = await fetch(probe.url, {
+            ...probe.options,
+            signal: AbortSignal.timeout(8000),
+          });
+          isValid = isOpenferenceCredentialAccepted(res.status);
+          if (!isValid) error = getOpenferenceValidationError(res.status);
+          break;
+        }
+        case "orcarouter": {
+          const probe = createOrcarouterProbe(apiKey);
+          const res = await fetch(probe.url, {
+            ...probe.options,
+            signal: AbortSignal.timeout(8000),
+          });
+          isValid = isOrcarouterCredentialAccepted(res.status);
+          if (!isValid) error = getOrcarouterValidationError(res.status);
+          break;
+        }
         case "nous": {
           // Nous exposes /models publicly, so a models request cannot validate
           // the Portal key. Use the smallest authenticated inference instead.

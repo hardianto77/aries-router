@@ -862,6 +862,53 @@ export async function refreshNousToken(refreshToken, log) {
   }, log);
 }
 
+// ── Openference (openference-pi) ──────────────────────────────────────────────
+export async function refreshOpenferenceToken(refreshToken, log) {
+  if (!refreshToken) return null;
+  return dedupRefresh("openference", refreshToken, async () => {
+    try {
+      const response = await fetch("https://openference.com/oauth/token", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded",
+          Accept: "application/json",
+          "User-Agent": "pi/openference",
+        },
+        body: new URLSearchParams({
+          grant_type: "refresh_token",
+          refresh_token: refreshToken,
+          client_id: "openference-pi",
+        }),
+        signal: AbortSignal.timeout(30000),
+      });
+
+      if (!response.ok) {
+        const error = await response.text().catch(() => "");
+        log?.error?.("TOKEN_REFRESH", "Failed to refresh Openference token", {
+          status: response.status,
+          error,
+        });
+        return null;
+      }
+
+      const data = await response.json().catch(() => ({}));
+      if (!data?.access_token) {
+        log?.error?.("TOKEN_REFRESH", "Openference token refresh returned no access_token");
+        return null;
+      }
+
+      return {
+        accessToken: data.access_token,
+        refreshToken: data.refresh_token || refreshToken,
+        expiresIn: data.expires_in || 3600,
+      };
+    } catch (error) {
+      log?.error?.("TOKEN_REFRESH", `Error refreshing Openference token: ${error.message}`);
+      return null;
+    }
+  }, log);
+}
+
 export async function refreshGlmToken(refreshToken, credentials, log) {
   const psd = credentials?.providerSpecificData || {};
   const family = psd.family === "bigmodel" ? "bigmodel" : "zai";

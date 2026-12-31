@@ -28,6 +28,9 @@ import { getZcodeUsage } from "./usage/zcode.js";
 import { getGlmUsage, getGlmResetCards, redeemGlmResetCard, getGlmClaimablePlans, claimGlmPlan, getGlmBalance, checkAndClaimZcodeStartPlan, ZCODE_START_PLAN_ID } from "./usage/glm.js";
 import { getCommandCodeUsage } from "./usage/commandcode.js";
 import { getNousUsage } from "./usage/nous.js";
+import { getMalibuUsage } from "./usage/malibu.js";
+import { getOpenferenceUsage } from "./usage/openference.js";
+import { getOrcarouterUsage } from "./usage/orcarouter.js";
 import { getFreePiUsage } from "./usage/freepi.js";
 import { getAwsQuickUsage } from "./usage/aws-quick.js";
 import { getJetBrainsUsage } from "./usage/jetbrains.js";
@@ -96,6 +99,12 @@ const USAGE_HANDLERS = {
   commandcode: (c) => getCommandCodeUsage(c.apiKey, c.proxyOptions),
   cursor: (c) => getCursorUsage(c.accessToken, c.providerSpecificData, c.proxyOptions),
   nous: (c) => getNousUsage(c.accessToken || c.apiKey, c.proxyOptions, c),
+  malibu: (c) => getMalibuUsage(c.apiKey || c.accessToken, c.proxyOptions, c),
+  ml: (c) => getMalibuUsage(c.apiKey || c.accessToken, c.proxyOptions, c),
+  openference: (c) => getOpenferenceUsage(c.accessToken || c.apiKey, c.proxyOptions, c),
+  of: (c) => getOpenferenceUsage(c.accessToken || c.apiKey, c.proxyOptions, c),
+  orcarouter: (c) => getOrcarouterUsage(c.apiKey || c.accessToken, c.proxyOptions, c),
+  or: (c) => getOrcarouterUsage(c.apiKey || c.accessToken, c.proxyOptions, c),
   freepi: (c) => getFreePiUsage(c.accessToken || c.apiKey, c.proxyOptions, c),
   // accessToken is the Quick id_token; tenantUrl/wsHost/awsAccountId ride psd
   "aws-quick": (c) => getAwsQuickUsage(c.accessToken, c.providerSpecificData, c.proxyOptions),

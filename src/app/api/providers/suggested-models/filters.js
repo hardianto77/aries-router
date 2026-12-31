@@ -1,6 +1,12 @@
 import opencodeRegistry from "open-sse/providers/registry/opencode.js";
 import freepiRegistry from "open-sse/providers/registry/freepi.js";
 import { normalizeNousFreeModels } from "open-sse/services/nous.js";
+import malibuRegistry from "open-sse/providers/registry/malibu.js";
+import { normalizeMalibuModels } from "open-sse/services/malibu.js";
+import openferenceRegistry from "open-sse/providers/registry/openference.js";
+import { normalizeOpenferenceModels } from "open-sse/services/openference.js";
+import orcarouterRegistry from "open-sse/providers/registry/orcarouter.js";
+import { normalizeOrcarouterModels } from "open-sse/services/orcarouter.js";
 
 // Free OpenCode models that don't use the "-free" id suffix. big-pickle answers
 // 200 on the free tier (verified 2026-10-15); union-alpha is a curated free id
@@ -58,6 +64,9 @@ export const FALLBACK_SUGGESTIONS = {
       ...(Number.isFinite(m.maxOutput) ? { maxOutput: m.maxOutput } : {}),
       ...(m.unavailable ? { unavailable: true } : {}),
     })),
+  "malibu": (malibuRegistry.models || []).map((m) => ({ ...m, isFree: Boolean(m.isFree) })),
+  "openference": (openferenceRegistry.models || []).map((m) => ({ ...m, isFree: Boolean(m.isFree) })),
+  "orcarouter": (orcarouterRegistry.models || []).map((m) => ({ ...m, isFree: Boolean(m.isFree) })),
   "opencode-free": (opencodeRegistry.models || [])
     .filter((m) => typeof m?.id === "string" && m.id)
     .map((m) => ({
@@ -216,6 +225,9 @@ export const FILTERS = {
       })
       .sort((a, b) => Number(b.isFree) - Number(a.isFree) || String(a.id).localeCompare(String(b.id))),
 
+  "malibu": (models) => normalizeMalibuModels(models),
+  "openference": (models) => normalizeOpenferenceModels(models),
+  "orcarouter": (models) => normalizeOrcarouterModels(models),
   "nous-free": (models) => {
     const list = normalizeNousFreeModels(models);
     return (Array.isArray(list) ? list : []).map((m) => ({

@@ -17,7 +17,22 @@ import {
   getNousApiKeyValidationError,
   isNousApiKeyAccepted,
 } from "open-sse/services/nous.js";
-import { refreshNousToken } from "open-sse/services/tokenRefresh.js";
+import { refreshNousToken, refreshOpenferenceToken } from "open-sse/services/tokenRefresh.js";
+import {
+  createMalibuApiKeyProbe,
+  getMalibuApiKeyValidationError,
+  isMalibuApiKeyAccepted,
+} from "open-sse/services/malibu.js";
+import {
+  createOpenferenceProbe,
+  getOpenferenceValidationError,
+  isOpenferenceCredentialAccepted,
+} from "open-sse/services/openference.js";
+import {
+  createOrcarouterProbe,
+  getOrcarouterValidationError,
+  isOrcarouterCredentialAccepted,
+} from "open-sse/services/orcarouter.js";
 import { acquireFreePiQueueLock, isFreePiApiKeyConnection, probeFreePiInferenceApiKey } from "open-sse/executors/freepi.js";
 import { CODEX_CLI_VERSION } from "open-sse/config/appConstants.js";
 import { buildKiroIdentityHeaders } from "open-sse/shared/kiroIdentity.js";
@@ -467,6 +482,50 @@ const OAUTH_TEST_CONFIG = {
       }
     },
   },
+  malibu: {
+    customTest: async (connection, effectiveProxy) => {
+      const token = connection.apiKey || connection.accessToken;
+      if (!token) return { valid: false, error: "No Malibu credential configured", refreshed: false };
+      const probe = createMalibuApiKeyProbe(token);
+      const res = await fetchWithConnectionProxy(probe.url, { ...probe.options, signal: AbortSignal.timeout(15000) }, effectiveProxy);
+      const valid = isMalibuApiKeyAccepted(res.status);
+      return { valid, error: valid ? null : getMalibuApiKeyValidationError(res.status), refreshed: false };
+    },
+  },
+  openference: {
+    customTest: async (connection, effectiveProxy) => {
+      const token = connection.accessToken || connection.apiKey;
+      if (!token) return { valid: false, error: "No Openference credential configured", refreshed: false };
+      const probe = createOpenferenceProbe(token);
+      const res = await fetchWithConnectionProxy(probe.url, { ...probe.options, signal: AbortSignal.timeout(15000) }, effectiveProxy);
+      if ((res.status === 401 || res.status === 403) && connection.refreshToken) {
+        const tokens = await refreshOAuthToken(connection);
+        if (tokens?.accessToken) {
+          const retryProbe = createOpenferenceProbe(tokens.accessToken);
+          const retryRes = await fetchWithConnectionProxy(retryProbe.url, { ...retryProbe.options, signal: AbortSignal.timeout(15000) }, effectiveProxy);
+          const valid = isOpenferenceCredentialAccepted(retryRes.status);
+          return {
+            valid,
+            error: valid ? null : getOpenferenceValidationError(retryRes.status),
+            refreshed: true,
+            newTokens: tokens,
+          };
+        }
+      }
+      const valid = isOpenferenceCredentialAccepted(res.status);
+      return { valid, error: valid ? null : getOpenferenceValidationError(res.status), refreshed: false };
+    },
+  },
+  orcarouter: {
+    customTest: async (connection, effectiveProxy) => {
+      const token = connection.apiKey || connection.accessToken;
+      if (!token) return { valid: false, error: "No OrcaRouter credential configured", refreshed: false };
+      const probe = createOrcarouterProbe(token);
+      const res = await fetchWithConnectionProxy(probe.url, { ...probe.options, signal: AbortSignal.timeout(15000) }, effectiveProxy);
+      const valid = isOrcarouterCredentialAccepted(res.status);
+      return { valid, error: valid ? null : getOrcarouterValidationError(res.status), refreshed: false };
+    },
+  },
   freepi: {
     // /me/stats answers 401 "invalid or expired token" for CLI tokens even while
     // chat completions work (verified against the live account), so a GET probe
@@ -684,6 +743,16 @@ async function refreshOAuthToken(connection) {
 
     if (provider === "codex" || provider === "chatgpt" || provider === "google-ai-plan" || provider === "grok-cli" || provider === "xai" || provider === "opencode-go" || provider === "opencode-zen") {
       return await refreshProviderCredentials(provider, connection, console);
+    }
+
+    if (provider === "openference") {
+      const refreshed = await refreshOpenferenceToken(refreshToken, console);
+      if (!refreshed) return null;
+      return {
+        accessToken: refreshed.accessToken,
+        expiresIn: refreshed.expiresIn || 3600,
+        refreshToken: refreshed.refreshToken || refreshToken,
+      };
     }
 
     if (provider === "nous") {
@@ -1061,6 +1130,24 @@ async function testApiKeyConnection(connection, effectiveProxy = null) {
       case "openrouter": {
         const res = await fetchWithConnectionProxy("https://openrouter.ai/api/v1/auth/key", { headers: { Authorization: `Bearer ${connection.apiKey}` } }, effectiveProxy);
         return { valid: res.ok, error: res.ok ? null : "Invalid API key" };
+      }
+      case "malibu": {
+        const probe = createMalibuApiKeyProbe(connection.apiKey);
+        const res = await fetchWithConnectionProxy(probe.url, { ...probe.options, signal: AbortSignal.timeout(15000) }, effectiveProxy);
+        const valid = isMalibuApiKeyAccepted(res.status);
+        return { valid, error: valid ? null : getMalibuApiKeyValidationError(res.status) };
+      }
+      case "openference": {
+        const probe = createOpenferenceProbe(connection.apiKey);
+        const res = await fetchWithConnectionProxy(probe.url, { ...probe.options, signal: AbortSignal.timeout(15000) }, effectiveProxy);
+        const valid = isOpenferenceCredentialAccepted(res.status);
+        return { valid, error: valid ? null : getOpenferenceValidationError(res.status) };
+      }
+      case "orcarouter": {
+        const probe = createOrcarouterProbe(connection.apiKey);
+        const res = await fetchWithConnectionProxy(probe.url, { ...probe.options, signal: AbortSignal.timeout(15000) }, effectiveProxy);
+        const valid = isOrcarouterCredentialAccepted(res.status);
+        return { valid, error: valid ? null : getOrcarouterValidationError(res.status) };
       }
       case "nous": {
         const probe = createNousApiKeyProbe(connection.apiKey);

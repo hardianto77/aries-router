@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img">
+  <title>OrcaRouter</title>
+  <rect width="256" height="256" rx="56" fill="#0F172A"/>
+  <path d="M54 148c14-44 50-72 94-72 34 0 54 18 54 38-18-8-38-10-58-4-26 8-48 26-90 38z" fill="#60A5FA"/>
+  <path d="M56 164c34-6 66-20 96-36 16 14 34 22 52 24-12 24-44 38-80 38-28 0-52-10-68-26z" fill="#2563EB"/>
+</svg>
