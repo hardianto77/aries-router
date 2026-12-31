@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img">
+  <title>Munito AI</title>
+  <rect width="256" height="256" rx="56" fill="#111827"/>
+  <path d="M52 188V68h28l48 64 48-64h28v120h-28v-72l-48 62-48-62v72H52z" fill="#F59E0B"/>
+</svg>

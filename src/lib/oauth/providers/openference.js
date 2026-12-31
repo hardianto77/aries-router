@@ -89,7 +89,8 @@ const openference = {
     scope: tokens.scope || OPENFERENCE_CONFIG.scope,
     tokenType: tokens.token_type || "Bearer",
     email: extra?.email || undefined,
-    displayName: extra?.displayName || "Openference User",
+    name: extra?.email || extra?.displayName || "Openference User",
+    displayName: extra?.displayName || extra?.email || "Openference User",
     providerSpecificData: {
       baseUrl: OPENFERENCE_CONFIG.inferenceBaseUrl,
       ...(extra?.plan ? { plan: extra.plan } : {}),

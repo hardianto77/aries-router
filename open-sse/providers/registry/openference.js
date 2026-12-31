@@ -23,7 +23,7 @@ const openference = {
     textIcon: "OF",
     website: OPENFERENCE_PORTAL_BASE_URL,
     notice: {
-      text: "Connect with OAuth Device Code or an Openference API key ($0/token on DeepSeek-V4.1-Flash-1214-Free & Qwen4-35B-A3B-Uncensored-Free).",
+      text: "OAuth Device Code or API key ($0/token models DeepSeek-V4.1-Flash-1214-Free & Qwen4-35B-A3B-Uncensored-Free require >$1 wallet balance on Openference).",
       signupUrl: OPENFERENCE_PORTAL_BASE_URL,
       apiKeyUrl: `${OPENFERENCE_PORTAL_BASE_URL}/app/settings/api-keys`,
     },

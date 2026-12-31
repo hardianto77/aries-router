@@ -21,7 +21,7 @@ const malibu = {
     textIcon: "ML",
     website: MALIBU_PORTAL_BASE_URL,
     notice: {
-      text: "Connect with OAuth Device Code (1M free tokens/day on glm-5.3-flash-uncensored + -free models, no card required) or a Malibu API key.",
+      text: "OAuth Device Code or API key: 1M free tokens/day on glm-5.3-flash-uncensored + gpt-6-luna-free (no CC). Note: deepseek-v4.1-flash-1214-free requires a Malibu paid subscription.",
       signupUrl: MALIBU_PORTAL_BASE_URL,
       apiKeyUrl: MALIBU_CONNECT_URL,
     },
@@ -48,8 +48,8 @@ const malibu = {
   },
   models: [
     { id: "glm-5.3-flash-uncensored", name: "GLM 5.3 Flash Uncensored (1M/day Free)", contextLength: 200000, maxOutput: 131072, isFree: true, reasoning: true, vision: false },
-    { id: "deepseek-v4.1-flash-1214-free", name: "DeepSeek V4.1 Flash 1214 (Free)", contextLength: 131072, maxOutput: 65536, isFree: true, reasoning: true, vision: true },
-    { id: "deepseek-v4.1-flash-1214-uncensored-free", name: "DeepSeek V4.1 Flash 1214 Uncensored (Free)", contextLength: 131072, maxOutput: 65536, isFree: true, reasoning: true, vision: true },
+    { id: "deepseek-v4.1-flash-1214-free", name: "DeepSeek V4.1 Flash 1214 (Paid Sub Free)", contextLength: 131072, maxOutput: 65536, isFree: false, reasoning: true, vision: true },
+    { id: "deepseek-v4.1-flash-1214-uncensored-free", name: "DeepSeek V4.1 Flash 1214 Uncensored (Paid Sub Free)", contextLength: 131072, maxOutput: 65536, isFree: false, reasoning: true, vision: true },
     { id: "gpt-6-luna-free", name: "GPT-6 Luna (Free)", contextLength: 131072, maxOutput: 32768, isFree: true, reasoning: true, vision: false },
     { id: "deepseek-v4.1-flash", name: "DeepSeek V4.1 Flash", contextLength: 1048576, maxOutput: 131072, isFree: false, reasoning: true, vision: false },
     { id: "deepseek-v4.1-flash-1214", name: "DeepSeek V4.1 Flash 1214", contextLength: 1048576, maxOutput: 131072, isFree: false, reasoning: true, vision: true },

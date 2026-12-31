@@ -41,6 +41,13 @@ import {
   getOrcarouterValidationError,
   isOrcarouterCredentialAccepted,
 } from "open-sse/services/orcarouter.js";
+import {
+  DLNEW_MODELS_URL,
+  MUNITO_MODELS_URL,
+  SUPERTOKEN_MODELS_URL,
+  createAetherComputeeProbe,
+  createBearerModelsProbe,
+} from "open-sse/services/freeApiProviders.js";
 import { normalizeProviderId } from "@/lib/providerNormalization";
 import { createKimiApiKeyProbe, isKimiApiKeyAccepted } from "open-sse/services/kimi.js";
 import { proxyAwareFetch } from "open-sse/utils/proxyFetch.js";
@@ -370,6 +377,34 @@ export async function POST(request) {
           });
           isValid = isOpenferenceCredentialAccepted(res.status);
           if (!isValid) error = getOpenferenceValidationError(res.status);
+          break;
+        }
+        case "aethercomputee": {
+          const probe = createAetherComputeeProbe(apiKey);
+          const res = await fetch(probe.url, { ...probe.options, signal: AbortSignal.timeout(10000) });
+          isValid = res.ok;
+          if (!isValid) error = res.status === 401 || res.status === 403 ? "Invalid AetherComputee API key" : `Validation failed (${res.status})`;
+          break;
+        }
+        case "munito": {
+          const probe = createBearerModelsProbe(MUNITO_MODELS_URL, apiKey);
+          const res = await fetch(probe.url, { ...probe.options, signal: AbortSignal.timeout(10000) });
+          isValid = res.ok;
+          if (!isValid) error = res.status === 401 || res.status === 403 ? "Invalid Munito AI API key" : `Validation failed (${res.status})`;
+          break;
+        }
+        case "dlnew": {
+          const probe = createBearerModelsProbe(DLNEW_MODELS_URL, apiKey);
+          const res = await fetch(probe.url, { ...probe.options, signal: AbortSignal.timeout(10000) });
+          isValid = res.ok;
+          if (!isValid) error = res.status === 401 || res.status === 403 ? "Invalid dl.new API key" : `Validation failed (${res.status})`;
+          break;
+        }
+        case "supertoken": {
+          const probe = createBearerModelsProbe(SUPERTOKEN_MODELS_URL, apiKey);
+          const res = await fetch(probe.url, { ...probe.options, signal: AbortSignal.timeout(10000) });
+          isValid = res.ok;
+          if (!isValid) error = res.status === 401 || res.status === 403 ? "Invalid SuperToken API key" : `Validation failed (${res.status})`;
           break;
         }
         case "orcarouter": {

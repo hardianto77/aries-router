@@ -55,6 +55,18 @@ const ICON_ALIASES = {
   or: "orcarouter.svg",
   orca: "orcarouter.svg",
   "orca-router": "orcarouter.svg",
+  aethercomputee: "aethercomputee.svg",
+  ac: "aethercomputee.svg",
+  aether: "aethercomputee.svg",
+  munito: "munito.svg",
+  mn: "munito.svg",
+  "munito-ai": "munito.svg",
+  dlnew: "dlnew.svg",
+  dl: "dlnew.svg",
+  "dl.new": "dlnew.svg",
+  supertoken: "supertoken.svg",
+  st: "supertoken.svg",
+  "super-token": "supertoken.svg",
 };
 
 const TYPE_PREFIX_ALIASES = {

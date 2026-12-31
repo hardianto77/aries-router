@@ -33,6 +33,13 @@ import {
   getOrcarouterValidationError,
   isOrcarouterCredentialAccepted,
 } from "open-sse/services/orcarouter.js";
+import {
+  DLNEW_MODELS_URL,
+  MUNITO_MODELS_URL,
+  SUPERTOKEN_MODELS_URL,
+  createAetherComputeeProbe,
+  createBearerModelsProbe,
+} from "open-sse/services/freeApiProviders.js";
 import { acquireFreePiQueueLock, isFreePiApiKeyConnection, probeFreePiInferenceApiKey } from "open-sse/executors/freepi.js";
 import { CODEX_CLI_VERSION } from "open-sse/config/appConstants.js";
 import { buildKiroIdentityHeaders } from "open-sse/shared/kiroIdentity.js";
@@ -1142,6 +1149,26 @@ async function testApiKeyConnection(connection, effectiveProxy = null) {
         const res = await fetchWithConnectionProxy(probe.url, { ...probe.options, signal: AbortSignal.timeout(15000) }, effectiveProxy);
         const valid = isOpenferenceCredentialAccepted(res.status);
         return { valid, error: valid ? null : getOpenferenceValidationError(res.status) };
+      }
+      case "aethercomputee": {
+        const probe = createAetherComputeeProbe(connection.apiKey);
+        const res = await fetchWithConnectionProxy(probe.url, { ...probe.options, signal: AbortSignal.timeout(15000) }, effectiveProxy);
+        return { valid: res.ok, error: res.ok ? null : "Invalid AetherComputee API key" };
+      }
+      case "munito": {
+        const probe = createBearerModelsProbe(MUNITO_MODELS_URL, connection.apiKey);
+        const res = await fetchWithConnectionProxy(probe.url, { ...probe.options, signal: AbortSignal.timeout(15000) }, effectiveProxy);
+        return { valid: res.ok, error: res.ok ? null : "Invalid Munito AI API key" };
+      }
+      case "dlnew": {
+        const probe = createBearerModelsProbe(DLNEW_MODELS_URL, connection.apiKey);
+        const res = await fetchWithConnectionProxy(probe.url, { ...probe.options, signal: AbortSignal.timeout(15000) }, effectiveProxy);
+        return { valid: res.ok, error: res.ok ? null : "Invalid dl.new API key" };
+      }
+      case "supertoken": {
+        const probe = createBearerModelsProbe(SUPERTOKEN_MODELS_URL, connection.apiKey);
+        const res = await fetchWithConnectionProxy(probe.url, { ...probe.options, signal: AbortSignal.timeout(15000) }, effectiveProxy);
+        return { valid: res.ok, error: res.ok ? null : "Invalid SuperToken API key" };
       }
       case "orcarouter": {
         const probe = createOrcarouterProbe(connection.apiKey);

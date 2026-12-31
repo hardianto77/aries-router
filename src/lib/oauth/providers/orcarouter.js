@@ -65,7 +65,8 @@ const orcarouter = {
   },
   postExchange: async (tokens) => {
     const token = tokens.api_key || tokens.access_token;
-    if (!token) return {};
+    const tokenEmail = tokens.email || tokens.user_email || undefined;
+    if (!token) return { email: tokenEmail };
     try {
       const res = await fetch(ORCAROUTER_CONFIG.keyInfoUrl, {
         headers: {
@@ -74,15 +75,22 @@ const orcarouter = {
         },
         signal: AbortSignal.timeout(5000),
       });
-      if (!res.ok) return {};
+      if (!res.ok) return { email: tokenEmail };
       const data = await res.json().catch(() => ({}));
       const info = data.data || data;
+      const email = tokenEmail || info.email || undefined;
+      const workspaceId = info.workspace_id ? String(info.workspace_id) : undefined;
+      const label = info.label || info.name || undefined;
+      const display = email || (workspaceId ? `OrcaRouter (ws-${workspaceId})` : label || "OrcaRouter Account");
       return {
-        label: info.label || info.name || undefined,
-        displayName: info.label || info.name || "OrcaRouter Account",
+        email,
+        workspaceId,
+        label,
+        name: display,
+        displayName: display,
       };
     } catch {
-      return {};
+      return { email: tokenEmail };
     }
   },
   mapTokens: (tokens, extra = {}) => ({
@@ -92,9 +100,12 @@ const orcarouter = {
     expiresIn: tokens.expires_in,
     scope: tokens.scope || ORCAROUTER_CONFIG.scope,
     tokenType: tokens.token_type || "Bearer",
-    displayName: extra?.displayName || "OrcaRouter Account",
+    email: extra?.email || undefined,
+    name: extra?.email || extra?.name || extra?.displayName || "OrcaRouter Account",
+    displayName: extra?.displayName || extra?.email || "OrcaRouter Account",
     providerSpecificData: {
       baseUrl: ORCAROUTER_CONFIG.inferenceBaseUrl,
+      ...(extra?.workspaceId ? { workspaceId: extra.workspaceId } : {}),
       ...(extra?.label ? { keyLabel: extra.label } : {}),
     },
   }),

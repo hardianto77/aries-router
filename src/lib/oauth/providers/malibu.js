@@ -58,7 +58,8 @@ const malibu = {
   },
   postExchange: async (tokens) => {
     const key = tokens.api_key || tokens.access_token;
-    if (!key) return {};
+    const pollEmail = tokens.email || tokens.user?.email || undefined;
+    if (!key) return { email: pollEmail };
     try {
       const res = await fetch(MALIBU_CONFIG.usageUrl, {
         headers: {
@@ -67,15 +68,21 @@ const malibu = {
         },
         signal: AbortSignal.timeout(5000),
       });
-      if (!res.ok) return {};
+      if (!res.ok) return { email: pollEmail };
       const data = await res.json().catch(() => ({}));
+      const email = pollEmail || data.email || data.user?.email || undefined;
+      const accountId = data.account_id || undefined;
+      const shortAcct = accountId ? accountId.replace(/^acct_/, "").slice(0, 8) : "";
+      const label = email || data.name || data.user?.name || (shortAcct ? `Malibu (${shortAcct})` : "Malibu Account");
       return {
-        email: data.email || data.user?.email || undefined,
-        displayName: data.name || data.user?.name || data.email || "Malibu AI User",
-        tier: data.tier || data.plan || undefined,
+        email,
+        accountId,
+        name: label,
+        displayName: label,
+        tier: data.billing_class || data.tier || data.plan || undefined,
       };
     } catch {
-      return {};
+      return { email: pollEmail };
     }
   },
   mapTokens: (tokens, extra = {}) => ({
@@ -83,9 +90,11 @@ const malibu = {
     apiKey: tokens.api_key || tokens.access_token,
     tokenType: "Bearer",
     email: extra?.email || undefined,
-    displayName: extra?.displayName || "Malibu AI User",
+    name: extra?.email || extra?.name || extra?.displayName || "Malibu Account",
+    displayName: extra?.displayName || extra?.email || "Malibu Account",
     providerSpecificData: {
       baseUrl: MALIBU_CONFIG.baseUrl,
+      ...(extra?.accountId ? { accountId: extra.accountId } : {}),
       ...(extra?.tier ? { tier: extra.tier } : {}),
     },
   }),

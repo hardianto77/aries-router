@@ -22,7 +22,7 @@ const orcarouter = {
     textIcon: "OR2",
     website: ORCAROUTER_PORTAL_BASE_URL,
     notice: {
-      text: "Connect with OAuth Device Code or an OrcaRouter API key ($0 request models: orcarouter/free, deepseek/deepseek-v4.1-flash-1214-free, z-ai/glm-5.3-flash-free).",
+      text: "OAuth Device Code or API key ($0 models orcarouter/free, deepseek-v4.1-flash-1214-free, glm-5.3-flash-free require linking an established GitHub account or balance).",
       signupUrl: ORCAROUTER_PORTAL_BASE_URL,
       apiKeyUrl: `${ORCAROUTER_PORTAL_BASE_URL}/settings/keys`,
     },

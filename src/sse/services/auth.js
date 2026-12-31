@@ -867,16 +867,19 @@ export async function markAccountUnavailable(connectionId, status, errorText, pr
   if (!shouldFallback) return { shouldFallback: false, cooldownMs: 0 };
 
   const reason = typeof errorText === "string" ? errorText.slice(0, 200) : "Provider error";
-  const freePiCreditError = resolveProviderId(provider) === "freepi" && isFreePiCreditOrCapError(status, errorText);
-  const isAccountWideBilling = status === 402 && !(freePiCreditError && model);
+  const resolvedProvId = resolveProviderId(provider);
+  const freePiCreditError = resolvedProvId === "freepi" && isFreePiCreditOrCapError(status, errorText);
+  const hybridFreeTierProviders = new Set(["freepi", "malibu", "openference", "orcarouter", "aethercomputee", "munito", "dlnew", "supertoken"]);
+  const isHybridModelGate = Boolean(model) && hybridFreeTierProviders.has(resolvedProvId) && (status === 402 || status === 403);
+  const isAccountWideBilling = status === 402 && !(freePiCreditError && model) && !isHybridModelGate;
   const lockUpdate = buildModelLockUpdate(githubResetAtMs || isAccountWideBilling ? null : model, cooldownMs);
   const connName = conn?.displayName || conn?.name || conn?.email || connectionId.slice(0, 8);
   const settings = await getSettings();
 
   // If an account is permanently dead (401 invalid key, 403 forbidden/banned, 402 out of credits/insufficient balance),
   // auto-delete it immediately when autoDeleteDeadKeys is enabled.
-  const isDeadAuth = status === 401 || (status === 403 && resolveProviderId(provider) !== "freepi");
-  const isOutOfCredits = !freePiCreditError && (status === 402 || (typeof errorText === "string" && (
+  const isDeadAuth = status === 401 || (status === 403 && !hybridFreeTierProviders.has(resolvedProvId));
+  const isOutOfCredits = !freePiCreditError && !isHybridModelGate && (status === 402 || (typeof errorText === "string" && (
     errorText.toLowerCase().includes("insufficient_quota") ||
     errorText.toLowerCase().includes("quota exceeded") ||
     errorText.toLowerCase().includes("out of credits") ||

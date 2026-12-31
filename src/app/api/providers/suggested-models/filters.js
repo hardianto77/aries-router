@@ -7,6 +7,15 @@ import openferenceRegistry from "open-sse/providers/registry/openference.js";
 import { normalizeOpenferenceModels } from "open-sse/services/openference.js";
 import orcarouterRegistry from "open-sse/providers/registry/orcarouter.js";
 import { normalizeOrcarouterModels } from "open-sse/services/orcarouter.js";
+import aethercomputeeRegistry from "open-sse/providers/registry/aethercomputee.js";
+import munitoRegistry from "open-sse/providers/registry/munito.js";
+import dlnewRegistry from "open-sse/providers/registry/dlnew.js";
+import supertokenRegistry from "open-sse/providers/registry/supertoken.js";
+import {
+  normalizeAetherComputeeModels,
+  normalizeBearerModelsProvider,
+  normalizeMunitoModels,
+} from "open-sse/services/freeApiProviders.js";
 
 // Free OpenCode models that don't use the "-free" id suffix. big-pickle answers
 // 200 on the free tier (verified 2026-10-15); union-alpha is a curated free id
@@ -67,6 +76,11 @@ export const FALLBACK_SUGGESTIONS = {
   "malibu": (malibuRegistry.models || []).map((m) => ({ ...m, isFree: Boolean(m.isFree) })),
   "openference": (openferenceRegistry.models || []).map((m) => ({ ...m, isFree: Boolean(m.isFree) })),
   "orcarouter": (orcarouterRegistry.models || []).map((m) => ({ ...m, isFree: Boolean(m.isFree) })),
+  "aethercomputee": (aethercomputeeRegistry.models || []).map((m) => ({ ...m, isFree: Boolean(m.isFree) })),
+  "munito": (munitoRegistry.models || []).map((m) => ({ ...m, isFree: Boolean(m.isFree) })),
+  "bearer-openai": [],
+  "dlnew": (dlnewRegistry.models || []).map((m) => ({ ...m, isFree: Boolean(m.isFree) })),
+  "supertoken": (supertokenRegistry.models || []).map((m) => ({ ...m, isFree: Boolean(m.isFree) })),
   "opencode-free": (opencodeRegistry.models || [])
     .filter((m) => typeof m?.id === "string" && m.id)
     .map((m) => ({
@@ -228,6 +242,9 @@ export const FILTERS = {
   "malibu": (models) => normalizeMalibuModels(models),
   "openference": (models) => normalizeOpenferenceModels(models),
   "orcarouter": (models) => normalizeOrcarouterModels(models),
+  "aethercomputee": (models) => normalizeAetherComputeeModels(models),
+  "munito": (models) => normalizeMunitoModels(models),
+  "bearer-openai": (models) => normalizeBearerModelsProvider(models),
   "nous-free": (models) => {
     const list = normalizeNousFreeModels(models);
     return (Array.isArray(list) ? list : []).map((m) => ({

@@ -7,9 +7,10 @@ export const MALIBU_CONNECT_URL = `${MALIBU_PORTAL_BASE_URL}/console/connect`;
 export const MALIBU_DEVICE_START_URL = `${MALIBU_BASE_URL}/auth/device/start`;
 export const MALIBU_DEVICE_POLL_URL = `${MALIBU_BASE_URL}/auth/device/poll`;
 
-const MALIBU_DAILY_FREE_IDS = new Set([
+const MALIBU_FREE_NO_CARD_IDS = new Set([
   "glm-5.3-flash-uncensored",
   "zai-org/glm-5.3-flash-uncensored",
+  "gpt-6-luna-free",
 ]);
 
 const asPositiveInt = (v) => {
@@ -20,8 +21,8 @@ const asPositiveInt = (v) => {
 export function isFreeMalibuModel(model) {
   const id = String(typeof model === "string" ? model : model?.id || "").trim().toLowerCase();
   if (!id) return false;
-  if (MALIBU_DAILY_FREE_IDS.has(id)) return true;
-  if (id.endsWith("-free") || id.endsWith(":free") || id.endsWith("/free")) return true;
+  // Malibu gates deepseek-v4.1-flash-1214-free behind active paid subscription (403 free_model_requires_subscription).
+  if (MALIBU_FREE_NO_CARD_IDS.has(id)) return true;
   if (typeof model === "object" && model !== null) {
     if (model.isFree === true || model.free === true) return true;
     const p = model.pricing;
