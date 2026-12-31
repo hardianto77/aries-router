@@ -382,7 +382,7 @@ export async function POST(request) {
         case "aethercomputee": {
           const probe = createAetherComputeeProbe(apiKey);
           const res = await fetch(probe.url, { ...probe.options, signal: AbortSignal.timeout(10000) });
-          isValid = res.ok;
+          isValid = res.ok || res.status === 429;
           if (!isValid) error = res.status === 401 || res.status === 403 ? "Invalid AetherComputee API key" : `Validation failed (${res.status})`;
           break;
         }

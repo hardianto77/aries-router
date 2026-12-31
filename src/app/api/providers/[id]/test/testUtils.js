@@ -1153,7 +1153,15 @@ async function testApiKeyConnection(connection, effectiveProxy = null) {
       case "aethercomputee": {
         const probe = createAetherComputeeProbe(connection.apiKey);
         const res = await fetchWithConnectionProxy(probe.url, { ...probe.options, signal: AbortSignal.timeout(15000) }, effectiveProxy);
-        return { valid: res.ok, error: res.ok ? null : "Invalid AetherComputee API key" };
+        if (res.ok) return { valid: true, error: null };
+        if (res.status === 429) {
+          const msg = await res.text().catch(() => "");
+          if (msg.toLowerCase().includes("claim 5m")) {
+            return { valid: true, error: null, warning: "Key valid — click 'Claim 5M Tokens' on aethercomputee.com dashboard to activate daily quota" };
+          }
+          return { valid: true, error: null, warning: "Key valid (5 RPM rate limit hit, retry shortly)" };
+        }
+        return { valid: false, error: res.status === 401 || res.status === 403 ? "Invalid AetherComputee API key" : `AetherComputee returned ${res.status}` };
       }
       case "munito": {
         const probe = createBearerModelsProbe(MUNITO_MODELS_URL, connection.apiKey);

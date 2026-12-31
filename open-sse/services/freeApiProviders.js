@@ -19,6 +19,12 @@ const asPositiveInt = (v) => {
   return Number.isInteger(n) && n > 0 ? n : undefined;
 };
 
+const AETHER_UNMETERED_FREE_IDS = new Set([
+  "glm-5.3-flash",
+  "deepseek-v4.1-flash",
+  "mimo-2.6-flash",
+]);
+
 export function normalizeAetherComputeeModels(payload) {
   const raw = Array.isArray(payload) ? payload : payload?.data || payload?.models || [];
   if (!Array.isArray(raw)) return [];
@@ -27,7 +33,7 @@ export function normalizeAetherComputeeModels(payload) {
       const id = typeof m?.id === "string" ? m.id.trim() : "";
       if (!id) return null;
       const tier = String(m.tier || "").toLowerCase();
-      const isFree = tier.includes("free") || m.isFree === true;
+      const isFree = AETHER_UNMETERED_FREE_IDS.has(id) || tier.includes("unmetered");
       const contextLength = asPositiveInt(m.context_window ?? m.context_length);
       const maxOutput = asPositiveInt(m.max_output_tokens);
       const vision = Array.isArray(m.modalities) ? m.modalities.includes("image") : undefined;
@@ -44,13 +50,20 @@ export function normalizeAetherComputeeModels(payload) {
     .sort((a, b) => Number(b.isFree) - Number(a.isFree) || String(a.id).localeCompare(String(b.id)));
 }
 
+const MUNITO_FREE_WORKING_IDS = new Set([
+  "deepseek-ai/deepseek-v4.1-flash-1017",
+  "deepseek-ai/deepseek-v4.1-flash-1214",
+  "google/gemma-4-12b",
+  "thinkingmachines/inkling-2-mini",
+]);
+
 export function normalizeMunitoModels(payload) {
   const raw = Array.isArray(payload) ? payload : payload?.data || payload?.models || [];
   if (!Array.isArray(raw)) return [];
   return raw
     .map((m) => {
       const id = typeof m?.id === "string" ? m.id.trim() : "";
-      if (!id || id.includes("ocr") || id.includes("harrier")) return null;
+      if (!id || !MUNITO_FREE_WORKING_IDS.has(id)) return null;
       return {
         id,
         name: m.name || id,
@@ -61,6 +74,12 @@ export function normalizeMunitoModels(payload) {
     .filter(Boolean);
 }
 
+const SUPERTOKEN_FREE_WORKING_IDS = new Set([
+  "st/deepseek-v4.1-flash-free",
+  "st/deepseek-ai/DeepSeek-V4-Flash-0731-free",
+  "st/MiniMaxAI/MiniMax-M2.7:FREE",
+]);
+
 export function normalizeBearerModelsProvider(payload) {
   const raw = Array.isArray(payload) ? payload : payload?.data || payload?.models || [];
   if (!Array.isArray(raw)) return [];
@@ -70,23 +89,32 @@ export function normalizeBearerModelsProvider(payload) {
       if (!id) return null;
       const lower = id.toLowerCase();
       const p = m.pricing;
+      // Note: st/zai-org/GLM-5.3-Flash:FREE currently returns upstream 401 from SuperToken's backend, so do not mark it isFree.
       const isFree =
-        m.isFree === true ||
-        m.free === true ||
-        lower.endsWith("-free") ||
-        lower.endsWith(":free") ||
-        (p && Number(p.prompt) === 0 && Number(p.completion) === 0);
+        id.startsWith("st/")
+          ? SUPERTOKEN_FREE_WORKING_IDS.has(id)
+          : Boolean(
+              m.isFree === true ||
+              m.free === true ||
+              m.access === "free" ||
+              lower.endsWith("-free") ||
+              lower.endsWith(":free") ||
+              (p && Number(p.prompt) === 0 && Number(p.completion) === 0)
+            );
       const contextLength = asPositiveInt(m.context_length ?? m.context_window);
       const maxOutput = asPositiveInt(m.max_output_tokens);
+      const vision = typeof m.vision === "boolean" ? m.vision : undefined;
       return {
         id,
-        name: m.name || id,
+        name: m.display_name || m.name || id,
         isFree: Boolean(isFree),
         ...(contextLength ? { contextLength } : {}),
         ...(maxOutput ? { maxOutput, maxOutputTokens: maxOutput } : {}),
+        ...(vision !== undefined ? { vision, isVL: vision } : {}),
       };
     })
-    .filter(Boolean);
+    .filter(Boolean)
+    .sort((a, b) => Number(b.isFree) - Number(a.isFree) || String(a.id).localeCompare(String(b.id)));
 }
 
 export function createBearerModelsProbe(url, apiKey) {

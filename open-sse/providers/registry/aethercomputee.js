@@ -17,7 +17,7 @@ const aethercomputee = {
     textIcon: "AC",
     website: "https://www.aethercomputee.com",
     notice: {
-      text: "50M tokens/month free (no CC): glm-5.3-flash, deepseek-v4.1-flash (unmetered free tier), glm-5.4 (1M/day free after Telegram verify).",
+      text: "Click 'Claim 5M Tokens' daily on aethercomputee.com dashboard to unlock glm-5.3-flash, deepseek-v4.1-flash & mimo-2.6-flash. glm-5.4 requires Telegram verify or $1.",
       signupUrl: "https://www.aethercomputee.com",
       apiKeyUrl: "https://www.aethercomputee.com",
     },
@@ -34,7 +34,7 @@ const aethercomputee = {
   models: [
     { id: "glm-5.3-flash", name: "GLM 5.3 Flash (Free / Unmetered)", contextLength: 200000, maxOutput: 128000, isFree: true, vision: true },
     { id: "deepseek-v4.1-flash", name: "DeepSeek V4.1 Flash (Free / Unmetered)", contextLength: 200000, maxOutput: 128000, isFree: true, vision: true },
-    { id: "glm-5.4", name: "GLM 5.4 (1M/day Free)", contextLength: 200000, maxOutput: 128000, isFree: true },
+    { id: "glm-5.4", name: "GLM 5.4 (Requires Telegram / $1)", contextLength: 200000, maxOutput: 128000, isFree: false },
     { id: "mimo-2.6-flash", name: "MiMo 2.6 Flash (Free / Unmetered)", contextLength: 200000, maxOutput: 128000, isFree: true, vision: true },
   ],
   serviceKinds: ["llm", "imageToText"],

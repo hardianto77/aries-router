@@ -65,6 +65,7 @@ const ICON_ALIASES = {
   dl: "dlnew.svg",
   "dl.new": "dlnew.svg",
   supertoken: "supertoken.svg",
+  stk: "supertoken.svg",
   st: "supertoken.svg",
   "super-token": "supertoken.svg",
 };

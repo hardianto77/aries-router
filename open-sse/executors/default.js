@@ -168,6 +168,12 @@ export class DefaultExecutor extends BaseExecutor {
 
   transformRequest(model, body, stream, credentials) {
     let transformed = this.applyJsonSchemaFallback(this.applyNousAttribution(model, body, stream, credentials));
+    if (this.provider === "supertoken" && transformed && typeof transformed === "object") {
+      const mId = String(transformed.model || model || "");
+      if (mId && !mId.startsWith("st/") && !mId.startsWith("stx/")) {
+        transformed = { ...transformed, model: `st/${mId}` };
+      }
+    }
 
     if (transformed && typeof transformed === "object") {
       // OpenAI-compatible upstreams (NVIDIA NIM, DeepSeek) reject `stream_options` on
